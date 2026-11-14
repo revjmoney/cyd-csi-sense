@@ -1,0 +1,59 @@
+# CYD-CSI-SENSE license and attribution notice
+
+**CYD-CSI-SENSE by JMSCNC**
+Copyright (C) 2026 Rev. J. Money / JMSCNC (https://jmscnc.com)
+
+Everything in this repository that Rev. J. Money / JMSCNC made is free software, licensed under the **GNU General
+Public License version 3, or (at your option) any later version** (GPL-3.0-or-later). The full license text is in
+[`LICENSE`](LICENSE). This covers:
+
+- the shared signal-processing and sensing code (`src/common/`)
+- the CYD receiver / touchscreen firmware (`src/cyd/`) and the helper firmware (`src/helper/`)
+- the build and configuration files (`platformio.ini`, `include/`)
+- the PC unit tests (`test/`) and the Python logging, plotting and training tool (`tools/`)
+- the documentation and dev log (`README.md`, `docs/`)
+
+## Attribution (additional term under GPLv3 section 7(b))
+
+As permitted by section 7(b) of the GPL v3, the following additional term applies to the CYD-CSI-SENSE work:
+
+> You must keep the author attribution **"CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC
+> (jmscnc.com)"** intact in every copy and every modified version: in the source file notices, in this NOTICE
+> file, and in the boot/about screen, documentation or product listing of anything you build, flash, sell or
+> share from it. You may add your own notice for your changes next to it, and you must mark your version as
+> modified.
+
+The attribution may not be removed, and it may not be used to suggest that JMSCNC endorses a modified version.
+(The names CYD-CSI-SENSE and JMSCNC identify the original work; changed versions should say they are changed.)
+
+## Other people's work in this repository
+
+These parts are NOT by JMSCNC and keep their own authors' licenses and notices:
+
+- **esp-csi** by Espressif Systems (Shanghai) Co., Ltd., Apache License 2.0
+  (https://github.com/espressif/esp-csi). Adapted, with the original notice kept at each use:
+  the LLTF-only CSI configuration and the "ping the router at a fixed rate" session from
+  `examples/get-started/csi_recv_router`, the ESP-NOW sender setup and ESP-NOW PHY-rate choice from
+  `examples/get-started/csi_send`, and the `CSI_DATA` raw serial line layout (so esp-csi's own
+  `csi_data_read_parse.py` can read our raw logs). Files: `src/helper/main.cpp`, `src/common/csi_radio.cpp`,
+  `src/cyd/serial_out.cpp`.
+- **LovyanGFX** by lovyan03 and contributors, FreeBSD (2-clause BSD) license
+  (https://github.com/lovyan03/LovyanGFX). Fetched by PlatformIO at build time, not stored in this repository.
+- **Arduino-ESP32** core and **ESP-IDF** by Espressif, LGPL-2.1+ / Apache-2.0. Fetched by PlatformIO, not stored here.
+
+Used as reference only (ideas and published parameters, no code copied):
+
+- **ESPectre** by Francesco Pace, GPL-3.0-only (https://github.com/francescopace/espectre): its Hampel
+  filter (raw window, 1.4826 MAD scale) and moving-variance motion segmentation confirmed our design choices.
+  No ESPectre code is included, so this repository stays GPL-3.0-or-later.
+- **ESP32-CSI-Tool** by Steven M. Hernandez, MIT (https://github.com/StevenMHernandez/ESP32-CSI-Tool): CSI buffer
+  layout and logging conventions.
+- The CYD pin map and touch calibration constants match Rev. J. Money's own CYD projects
+  (`CYD-SINGLE-CELL-PET`, `axis-bbs`), which are by JMSCNC. Pin assignments are hardware facts of the
+  ESP32-2432S028R board.
+
+## Your home, your data
+
+CYD-CSI-SENSE senses radio reflections in a room. Use it only in a home or space you own or have permission to
+monitor, tell the people who live there, and don't point it at neighbours. It stores fingerprints on the CYD only
+and sends nothing to the internet.

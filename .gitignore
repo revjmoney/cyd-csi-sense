@@ -1,0 +1,29 @@
+# PlatformIO / build output
+.pio/
+.pioenvs/
+.piolibdeps/
+build/
+test/host/build/
+*.bin
+*.elf
+*.map
+
+# Local secrets: copy include/config.example.h to include/config.h
+include/config.h
+
+# Python / data
+__pycache__/
+*.pyc
+.venv/
+tools/out/
+*.csv
+!tools/sample_*.csv
+
+# Release zip
+*.zip
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
