@@ -117,8 +117,9 @@ def main():
 
     # Frame strip: walk, contact, bow, stumble, TRIPPED in, a mid word, EL WARNO, wrapped phrase
     # Pick indices spread across the period, plus known scene times.
-    # walk, contact, bow, stumble, TRIPPED, ALERT!!!, EL WARNO, DE LA ALARMO, snap
-    picks_ms = [500, 1400, 1900, 2500, 3720, 5880, 9120, 10200, 11100]
+    # walk, contact, bow, stumble, TRIPPED, ACHTUNG!, ¡INTRUSO!, DE LA ALARMO, snap
+    # hold mid for word i is 3720 + i*1080 ms; snap mid is past 15360
+    picks_ms = [500, 1400, 1900, 2500, 3720, 8040, 11280, 14520, 15610]
     picks = []
     for ms in picks_ms:
         i = min(int(ms * fps / 1000), n - 1)

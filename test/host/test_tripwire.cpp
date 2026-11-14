@@ -27,12 +27,19 @@ int main() {
     fbInit(A, a, 160, 120);
     fbInit(B, b, 160, 120);
 
-    CHECK(alertCount() == 7);
+    CHECK(alertCount() == 11);
     CHECK(strcmp(alertWord(0), "TRIPPED") == 0);
-    CHECK(strcmp(alertWord(5), "EL WARNO") == 0);
-    CHECK(strstr(alertWord(6), "DE LA ALARMO") != nullptr);
-    CHECK(strchr(alertWord(6), '\n') != nullptr);
-    CHECK(strstr(alertWord(6), "NO QUIETO!") != nullptr);
+    CHECK(strcmp(alertWord(4), "ACHTUNG!") == 0);
+    CHECK(strstr(alertWord(5), "EINDRING") != nullptr);
+    CHECK(strchr(alertWord(5), '\n') != nullptr);  // wrapped
+    CHECK(strstr(alertWord(5), "LING!") != nullptr);
+    CHECK(strstr(alertWord(7), "INTRUSO!") != nullptr);
+    CHECK((unsigned char)alertWord(7)[0] == 0xC2 && (unsigned char)alertWord(7)[1] == 0xA1);
+    CHECK(strcmp(alertWord(8), "ACTIVO") == 0);
+    CHECK(strcmp(alertWord(9), "EL WARNO") == 0);
+    CHECK(strstr(alertWord(10), "DE LA ALARMO") != nullptr);
+    CHECK(strchr(alertWord(10), '\n') != nullptr);
+    CHECK(strstr(alertWord(10), "NO QUIETO!") != nullptr);
 
     // Mid-walk: posts, taut-ish string, and a figure (some ink left of the wire).
     fbClear(f, false);
@@ -58,12 +65,33 @@ int main() {
     // Word cards: single line and the wrapped joke phrase both have ink.
     wordCard(f, "TRIPPED");
     CHECK(litCount(f, 0, 0, 160, 120) > 40);
-    wordCard(f, alertWord(6));
+    wordCard(f, alertWord(10));
     CHECK(litCount(f, 0, 0, 160, 120) > 60);
     // Two-line wrap: ink in an upper band and a lower band, not a single row.
     int upper = litCount(f, 0, 30, 160, 60);
     int lower = litCount(f, 0, 60, 160, 90);
     CHECK(upper > 20 && lower > 20);
+
+    // EINDRINGLING! is wrapped too
+    wordCard(f, alertWord(5));
+    CHECK(litCount(f, 0, 30, 160, 60) > 15 && litCount(f, 0, 60, 160, 90) > 15);
+
+    // UTF-8 ¡ is one glyph, not two bytes, and is not drawn as '?' or '!'.
+    CHECK(textW("\xC2\xA1INTRUSO!", 2) == textW("!INTRUSO!", 2));
+    CHECK(textW("\xC2\xA1INTRUSO!", 2) != textW("??INTRUSO!", 2));
+    uint8_t gInv[fbBytes(16, 16)], gBang[fbBytes(16, 16)], gQ[fbBytes(16, 16)];
+    BitFb Fi, Fb, Fq;
+    fbInit(Fi, gInv, 16, 16);
+    fbInit(Fb, gBang, 16, 16);
+    fbInit(Fq, gQ, 16, 16);
+    fbClear(Fi, false); fbText(Fi, 1, 1, "\xC2\xA1", 1, true);
+    fbClear(Fb, false); fbText(Fb, 1, 1, "!", 1, true);
+    fbClear(Fq, false); fbText(Fq, 1, 1, "?", 1, true);
+    CHECK(memcmp(Fi.p, Fb.p, fbBytes(16, 16)) != 0);
+    CHECK(memcmp(Fi.p, Fq.p, fbBytes(16, 16)) != 0);
+    // inverted bang: a lit pixel in the top row of the cell, and in the bottom row
+    CHECK(fbGet(Fi, 3, 1) && fbGet(Fi, 3, 7));
+    CHECK(!fbGet(Fi, 3, 2));  // gap under the dot
 
     // Sequence period is stable and long enough to cover the walk + every word.
     uint32_t period = seqPeriodMs();
@@ -107,7 +135,7 @@ int main() {
 
     // Every word hold is distinct (blink cycle actually changes the text).
     // Walk the timeline and capture a frame in each WORD hold.
-    uint8_t holds[7][fbBytes(160, 120)];
+    uint8_t holds[11][fbBytes(160, 120)];
     int got = 0;
     // We don't export the segment table, so sample many frames and pick
     // ones that match each wordCard exactly.
@@ -125,9 +153,9 @@ int main() {
         }
         CHECK(found);
     }
-    CHECK(got == 7);
-    for (int i = 0; i < 7; i++)
-        for (int j = i + 1; j < 7; j++)
+    CHECK(got == 11);
+    for (int i = 0; i < 11; i++)
+        for (int j = i + 1; j < 11; j++)
             CHECK(memcmp(holds[i], holds[j], fbBytes(160, 120)) != 0);
 
     // New transitions land on the destination and mid-frames are mixed.
@@ -144,7 +172,7 @@ int main() {
     CHECK(memcmp(f.p, B.p, fbBytes(160, 120)) != 0);
     CHECK(memcmp(f.p, A.p, fbBytes(160, 120)) != 0);
 
-    printf("tripwire: scene, bowed string, 7 alert words (incl. wrapped DE LA ALARMO),\n");
+    printf("tripwire: scene, bowed string, 11 alert words (incl. ACHTUNG, EINDRINGLING, INTRUSO, ACTIVO),\n");
     printf("  transitions never hard-cut, period %u ms, wipe/iris/fbTransDur ok\n", period);
     if (fails) { printf("%d tripwire test(s) FAILED\n", fails); return 1; }
     printf("all tripwire tests passed\n");

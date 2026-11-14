@@ -119,21 +119,66 @@ void fbCircle(BitFb& f, int cx, int cy, int r, bool fill) {
     }
 }
 
+// Next Unicode code point in a UTF-8 string. Advances p. Returns 0 at end.
+static unsigned nextCp(const char*& p) {
+    if (!p) return 0;
+    unsigned char c = (unsigned char)*p;
+    if (!c) return 0;
+    p++;
+    if (c < 0x80) return c;
+    if ((c & 0xE0) == 0xC0) {
+        unsigned char c1 = (unsigned char)*p;
+        if ((c1 & 0xC0) == 0x80) {
+            p++;
+            unsigned cp = ((unsigned)(c & 0x1F) << 6) | (c1 & 0x3F);
+            return cp >= 0x80 ? cp : (unsigned)'?';
+        }
+        return (unsigned)'?';
+    }
+    if ((c & 0xF0) == 0xE0) {
+        unsigned char c1 = (unsigned char)*p;
+        unsigned char c2 = c1 ? (unsigned char)p[1] : 0;
+        if (c1 && (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            p += 2;
+            unsigned cp = ((unsigned)(c & 0x0F) << 12) | ((unsigned)(c1 & 0x3F) << 6) | (c2 & 0x3F);
+            return cp >= 0x800 ? cp : (unsigned)'?';
+        }
+        return (unsigned)'?';
+    }
+    if ((c & 0xF8) == 0xF0) {
+        while (((unsigned char)*p & 0xC0) == 0x80) p++;
+        return (unsigned)'?';
+    }
+    return (unsigned)'?';
+}
+
+static const uint8_t* glyphCols(unsigned cp) {
+    if (cp >= (unsigned)FONT_FIRST && cp <= (unsigned)FONT_LAST)
+        return &font5x7[(cp - FONT_FIRST) * 5];
+    for (int i = 0; i < FONT_EXT_N; i++)
+        if (font5x7_ext[i].cp == (uint16_t)cp) return font5x7_ext[i].col;
+    return &font5x7[('?' - FONT_FIRST) * 5];
+}
+
 int textW(const char* t, int sc) {
     if (!t || sc < 1) return 0;
-    int n = (int)strlen(t);
+    int n = 0;
+    const char* p = t;
+    while (nextCp(p)) n++;
     return n ? n * 6 * sc - sc : 0;
 }
 
 void fbText(BitFb& f, int x, int y, const char* t, int sc, bool on) {
     if (!t || sc < 1) return;
-    for (; *t; t++, x += 6 * sc) {
-        unsigned c = (unsigned char)*t;
-        if (c < FONT_FIRST || c > FONT_LAST) c = '?';
-        const uint8_t* g = &font5x7[(c - FONT_FIRST) * 5];
+    const char* p = t;
+    while (*p) {
+        unsigned cp = nextCp(p);
+        if (!cp) break;
+        const uint8_t* g = glyphCols(cp);
         for (int col = 0; col < 5; col++)
             for (int row = 0; row < 7; row++)
                 if (g[col] & (1u << row)) fbFill(f, x + col * sc, y + row * sc, sc, sc, on);
+        x += 6 * sc;
     }
 }
 

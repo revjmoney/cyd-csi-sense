@@ -20,6 +20,7 @@ int main() {
     fbText(f, 2, 2, "A", 1, true);
     CHECK(textW("A", 1) == 5);
     CHECK(textW("AB", 1) == 11);
+    CHECK(textW("\xC2\xA1", 1) == 5);  // ¡ is one cell, not two bytes
     CHECK(smooth(0) == 0 && smooth(1024) == 1024);
     CHECK(smooth(512) > 500 && smooth(512) < 600);
 

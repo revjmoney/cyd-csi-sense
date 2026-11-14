@@ -41,7 +41,11 @@ static const char* kAlerts[] = {
     "INTRUDER",                // English
     "ALERT!!!",                // English
     "ALARM!!!",                // German
+    "ACHTUNG!",                // German
+    "EINDRING\nLING!",        // German (wrapped: 13 glyphs won't fit at 2x)
     "ALERTA!!!",               // Spanish
+    "\xC2\xA1INTRUSO!",      // Spanish ¡INTRUSO!
+    "ACTIVO",                  // Spanish
     "EL WARNO",
     "DE LA ALARMO\nNO QUIETO!",
 };
@@ -57,12 +61,20 @@ static const BitTrans kEdgeTr[] = {
     BT_IRIS,    // ALERT!!! out
     BT_GLITCH,  // ALARM!!! in
     BT_WIPE,    // ALARM!!! out
-    BT_CRT,     // ALERTA!!! in
-    BT_BLINDS,  // ALERTA!!! out
-    BT_IRIS,    // EL WARNO in
-    BT_PIXEL,   // EL WARNO out
-    BT_WIPE,    // DE LA ALARMO in
-    BT_GLITCH,  // last word -> snap
+    BT_CRT,     // ACHTUNG! in
+    BT_BLINDS,  // ACHTUNG! out
+    BT_PIXEL,   // EINDRINGLING in
+    BT_IRIS,    // EINDRINGLING out
+    BT_GLITCH,  // ALERTA!!! in
+    BT_WIPE,    // ALERTA!!! out
+    BT_CRT,     // ¡INTRUSO! in
+    BT_BLINDS,  // ¡INTRUSO! out
+    BT_IRIS,    // ACTIVO in
+    BT_PIXEL,   // ACTIVO out
+    BT_WIPE,    // EL WARNO in
+    BT_GLITCH,  // EL WARNO out
+    BT_CRT,     // DE LA ALARMO in
+    BT_IRIS,    // last word -> snap
 };
 static constexpr int kNEdge = (int)(sizeof(kEdgeTr) / sizeof(kEdgeTr[0]));
 
@@ -432,9 +444,10 @@ struct Seg {
 };
 
 // Build the segment list once (tiny).
-static void buildSegs(Seg* s, int& n) {
+static void buildSegs(Seg* s, int& n, int cap) {
     n = 0;
     auto push = [&](SegKind k, int wa, int wb, BitTrans tr, uint32_t dur) {
+        if (n >= cap) return;
         s[n].kind = k;
         s[n].word = wa;
         s[n].wordB = wb;
@@ -453,7 +466,7 @@ static void buildSegs(Seg* s, int& n) {
     }
     push(SEG_TRANS, kNAlert - 1, -3, kEdgeTr[e++], kWordToSnap);  // last word -> snap
     push(SEG_SNAP, 0, 0, BT_CRT, kSnapMs);
-    // e should equal kNEdge (14): 1 figure->word + 6*(out+in) + 1 word->snap.
+    // e should equal kNEdge (22): 1 figure->word + 10*(out+in) + 1 word->snap.
     if (e != kNEdge) push(SEG_SNAP, 0, 0, BT_CRT, 0);  // keeps n in bounds if the table drifts
 }
 
@@ -470,9 +483,10 @@ static void drawKind(BitFb& f, int kind, int word, uint32_t localMs) {
 }
 
 void seqFrame(BitFb& out, BitFb& scratchA, BitFb& scratchB, uint32_t tMs) {
-    Seg segs[32];
+    // 5 + 3*(N-1) segments: anim, fig->w0, hold w0, then (out,in,hold) per remaining word, word->snap, snap.
+    Seg segs[8 + 3 * kNAlert];
     int n = 0;
-    buildSegs(segs, n);
+    buildSegs(segs, n, (int)(sizeof(segs) / sizeof(segs[0])));
     uint32_t period = seqPeriodMs();
     uint32_t t = period ? (tMs % period) : 0;
     uint32_t acc = 0;

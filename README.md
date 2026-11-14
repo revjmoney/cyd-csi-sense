@@ -151,8 +151,8 @@ group key. Synthetic radio and CSI model: not measured data.*
   figure walks in, its shin catches a taut string between two posts, the string bows and vibrates with the
   leg, and the figure stumbles. Then each alert word blinks in and out with a varied transition (CRT, blinds,
   pixel, glitch, wipe, iris — never a hard cut), including **TRIPPED / INTRUDER / ALERT!!!** (English),
-  **ALARM!!!** (German), **ALERTA!!!** (Spanish), **EL WARNO**, and **DE LA ALARMO NO QUIETO!** (wrapped to
-  two lines). The switch between the figure and the text also uses a transition. The string then snaps back
+  **ALARM!!! / ACHTUNG! / EINDRINGLING!** (German, the last wrapped to two lines), **ALERTA!!! / ¡INTRUSO!
+  / ACTIVO** (Spanish), **EL WARNO**, and **DE LA ALARMO NO QUIETO!** (wrapped to two lines). The switch between the figure and the text also uses a transition. The string then snaps back
   and the loop repeats. The same sequence plays on the master's 1-bit retro theme when a contact is flagged.
   A display-off command still blanks the panel.
 - **Node displays:** from the **master** CYD, **SETUP > SCREENS ON/OFF** (or the dashboard, or
@@ -212,7 +212,7 @@ with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of 
 | env | RAM (static) | flash |
 |---|---|---|
 | cyd | 26.2 % (85,912 B) | 56.4 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| cyd-node | 25.3 % (82,880 B) | 55.7 % of a 1.9 MB app partition (`min_spiffs`) |
+| cyd-node | 25.3 % (82,880 B) | 55.8 % of a 1.9 MB app partition (`min_spiffs`) |
 | helper | 14.4 % (47,124 B) | 60.7 % |
 | node | 14.3 % (46,780 B) | 60.4 % |
 
@@ -414,8 +414,9 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
 26. [ ] Numbers: the first unit up is node 1 / MASTER. Later units take 2, 3, … and keep that number after a
     reboot. Power off the master: another unit takes over; power it back: it reclaims master.
 27. [ ] On a follower CYD (`cyd-node`): the 1-bit node screen is always moving; walk a link and the stick
-    figure walks into the tripwire, then TRIPPED / INTRUDER / ALERT!!! / ALARM!!! / ALERTA!!! / EL WARNO /
-    DE LA ALARMO NO QUIETO! each blink in and out with a transition (no hard cuts). SETUP > SCREENS OFF on
+    figure walks into the tripwire, then TRIPPED / INTRUDER / ALERT!!! / ALARM!!! / ACHTUNG! /
+    EINDRINGLING! / ALERTA!!! / ¡INTRUSO! / ACTIVO / EL WARNO / DE LA ALARMO NO QUIETO! each blink in and
+    out with a transition (no hard cuts). SETUP > SCREENS OFF on
     the master blanks it; SCREENS ON brings it back.
 28. [ ] THEME on the master: COLOR and RETRO 1-bit, with a CRT transition; it is still there after a reboot.
 29. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.

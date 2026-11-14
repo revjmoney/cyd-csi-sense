@@ -4,7 +4,8 @@
 
 Jason asked for a 1-bit LCD-style animation of a stick figure walking into a tripwire, its shin catching
 the taut string, the string moving with the leg, then a stumble; then for every alert word to blink in and
-out with transitions (never a hard cut), including English, German, Spanish, **EL WARNO**, and
+out with transitions (never a hard cut), including English, German (**ALARM!!!**, **ACHTUNG!**,
+**EINDRINGLING!**), Spanish (**ALERTA!!!**, **¡INTRUSO!**, **ACTIVO**), **EL WARNO**, and
 **DE LA ALARMO NO QUIETO!**.
 
 Everything here is **built, compiles in the four firmware envs, and passes the host tests. None of it has
@@ -20,8 +21,10 @@ overshoot and the loop resets.
 
 ## Alert words
 
-The cycle is TRIPPED, INTRUDER, ALERT!!! (English), ALARM!!! (German), ALERTA!!! (Spanish), EL WARNO, and
-DE LA ALARMO NO QUIETO! wrapped to two lines so it fits the 160×120 1-bit buffer. Each word blinks in and
+The cycle is TRIPPED, INTRUDER, ALERT!!! (English), ALARM!!!, ACHTUNG!, EINDRINGLING! (German; the last
+wrapped to two lines), ALERTA!!!, ¡INTRUSO!, ACTIVO (Spanish), EL WARNO, and DE LA ALARMO NO QUIETO!
+wrapped to two lines so it fits the 160×120 1-bit buffer. The inverted exclamation in ¡INTRUSO! is a new
+U+00A1 glyph in the 5x7 ext table; `fbText` / `textW` decode UTF-8 to find it. Each word blinks in and
 blinks out with a varied transition from the existing set plus two new ones (wipe, iris). The switch
 between the stick figure and the first word, and from the last word back to the snapping string, also uses
 a transition. `fbTransDur` compresses the native CRT / blinds / pixel / glitch / wipe / iris timings so the
