@@ -7,8 +7,8 @@ Everything in this repository that Rev. J. Money / JMSCNC made is free software,
 Public License version 3, or (at your option) any later version** (GPL-3.0-or-later). The full license text is in
 [`LICENSE`](LICENSE). This covers:
 
-- the shared signal-processing and sensing code (`src/common/`)
-- the CYD receiver / touchscreen firmware (`src/cyd/`) and the helper firmware (`src/helper/`)
+- the shared signal-processing and sensing code and the PERIMETER mesh code (`src/common/`)
+- the CYD receiver / touchscreen / HUD firmware (`src/cyd/`) and the helper / perimeter node firmware (`src/helper/`)
 - the build and configuration files (`platformio.ini`, `include/`)
 - the PC unit tests (`test/`) and the Python logging, plotting and training tool (`tools/`)
 - the documentation and dev log (`README.md`, `docs/`)
@@ -43,6 +43,9 @@ These parts are NOT by JMSCNC and keep their own authors' licenses and notices:
 
 Used as reference only (ideas and published parameters, no code copied):
 
+- **SipHash-2-4** by Jean-Philippe Aumasson and Daniel J. Bernstein (https://www.aumasson.jp/siphash/ ,
+  reference code CC0). `src/common/perimeter.cpp` implements it from the published algorithm and checks the
+  paper's test vector in `test/host/test_perimeter.cpp`.
 - **ESPectre** by Francesco Pace, GPL-3.0-only (https://github.com/francescopace/espectre): its Hampel
   filter (raw window, 1.4826 MAD scale) and moving-variance motion segmentation confirmed our design choices.
   No ESPectre code is included, so this repository stays GPL-3.0-or-later.

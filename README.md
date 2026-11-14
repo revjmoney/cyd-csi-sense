@@ -36,6 +36,10 @@ and turns them into:
 - **Breathing rate** (6–30 per minute) when someone sits still near a strong link
 - **Zone:** "couch", "desk" or "doorway", from fingerprints you record on the touchscreen, classified on the board
   with kNN
+- a **HUD tab** (black / orange / grey / red, animated): every unit and link on a map, links lighting up
+  amber to red when disturbed, and a **CONTACT** marker with a trail
+- **PERIMETER MODE:** any number of battery ESP32 nodes that auto-join each other and the CYD, measure every
+  link between them and relay per-link motion scores to the CYD's ring map (see below)
 - a live **CSI waterfall**, a **touch UI** on the CYD, and a **web dashboard** at `http://cyd-csi.local`
 - **serial CSV** for offline work, with a Python tool to log, plot and test zone training
 
@@ -69,37 +73,103 @@ blinks with ESP-NOW traffic. Keep both boards' PCB antennas clear of metal, cabl
 
 ## Field modes
 
-| | ROUTER (default) | HOTSPOT | STANDALONE |
-|---|---|---|---|
-| transmitter | your home router | a phone hotspot | the helper (soft-AP + ESP-NOW) |
-| helper | joins the router, pings it ~100/s | joins the hotspot, pings it 50–100/s so it never dozes | runs its own soft-AP on a fixed channel |
-| CYD | listens on the router channel (joins too if it has the password, for the dashboard) | joins and pings the hotspot too if it has the password | answers with ESP-NOW at 50/s (CYD > helper link) and serves the dashboard on its own soft-AP |
-| baseline | saved per router | saved per hotspot, with a **drift warning** if the phone moved | saved per helper |
-| outside WiFi | yes | phone only | **none** |
+| | ROUTER (default) | HOTSPOT | STANDALONE | PERIMETER |
+|---|---|---|---|---|
+| transmitter | your home router | a phone hotspot | the helper (soft-AP + ESP-NOW) | every unit (5 beacons/s each) |
+| helper | joins the router, pings it ~100/s | joins the hotspot, pings it 50–100/s so it never dozes | runs its own soft-AP on a fixed channel | becomes a perimeter node (or flash the `node` env) |
+| CYD | listens on the router channel (joins too if it has the password, for the dashboard) | joins and pings the hotspot too if it has the password | answers with ESP-NOW at 50/s (CYD > helper link) and serves the dashboard on its own soft-AP | base station: a node itself, plus the map, HUD and dashboard soft-AP |
+| baseline | saved per router | saved per hotspot, with a **drift warning** if the phone moved | saved per helper | adaptive, per link, on every unit |
+| outside WiFi | yes | phone only | **none** | **none** |
 
 Pick the mode in `include/csi_config.h` (`CFG_FIELD_MODE`) or on the CYD under **SETUP > MODE > APPLY**, or on
 the dashboard. The helper follows the CYD's choice over ESP-NOW and reboots into it.
+
+## PERIMETER MODE
+
+Ring a camp, a yard or a driveway with cheap battery ESP32s and watch the link lines on the CYD.
+
+![PERIMETER simulation](docs/media/sim-perimeter-map.png)
+*SIMULATED: 8 nodes on a 15 m ring, the CYD base inside it, one walker crossing, one stranger's unit with another
+group key. Synthetic radio and CSI model: not measured data.*
+
+**How it works**
+
+- **Units:** the CYD (base) plus any number of plain ESP32s running the `helper` firmware in PERIMETER mode, or
+  the `node` env (same code, locked to PERIMETER). Battery-powered nodes are fine.
+- **Auto-join:** every unit broadcasts a 26-byte ESP-NOW beacon on `CFG_PERIM_CHANNEL` a few times a second
+  (`CFG_PERIM_BEACON_HZ`, default 5). Its ID comes from its MAC (last two bytes, shown in hex). Anyone who hears a
+  valid beacon adds the sender to a neighbour table: no pairing, no setup. Units drop out after 10 s of silence.
+- **Group key:** beacons and summaries carry a group ID and a SipHash-2-4 tag keyed from `CFG_PERIM_GROUP`, so
+  other people's units, or a second group of your own, are ignored. It authenticates; it does **not** encrypt,
+  and someone recording your frames could replay them. **Change the passphrase** and flash the same one everywhere.
+- **Per-link scores:** every beacon is also a CSI probe. Each unit scores each neighbour link against that link's
+  own adaptive baseline (20 s calibration after a neighbour appears, then slow tracking while quiet; a link that
+  stays hot for minutes slowly re-learns). 1.0 = threshold (`CFG_PERIM_K`). **Scores travel, not raw CSI.**
+- **Mesh relay:** twice a second each unit sends a summary (≤76 bytes: peer ID, score and RSSI per link, battery,
+  hops). Summaries flood toward the base hop by hop with a TTL of 8 and (origin, sequence) de-duplication. Only
+  units closer to the base than the copy's sender re-broadcast it (gradient flooding), which cut relay traffic
+  about 6x in the simulation and still delivered 93% of summaries over up to 3 hops.
+- **Base map:** the CYD collects every link, colours it by score, and estimates a **contact** from the disturbed
+  link lines: where two disturbed links cross, the weighted crossing point; otherwise the weighted centre of the
+  disturbed links. A trail and arrow show the direction of travel; "-> BASE / AWAY" is that trail measured
+  against the base's spot on the map.
+- **Layout:** by default the base is in the middle and the nodes go around a ring in neighbour order. For a real
+  map, open **HUD > PLACE**, tap a node, then tap where it really is (saved on the CYD). **RING** goes back to the
+  automatic layout. No GPS.
+- **Battery:** set `CFG_NODE_VBAT_PIN` (an ADC pin with a divider, e.g. GPIO35 + 2×100 kΩ, `CFG_NODE_VBAT_DIVIDER
+  2.0`) and each node's voltage shows on the HUD (red under 3.4 V) and dashboard.
+- **Low power:** `CFG_PERIM_LOW_POWER 1` drops the CPU to 80 MHz, beacons to 2/s and summaries to 1/s, and turns
+  the LED off. The radio must stay on to hear neighbours, so the saving is modest: an ESP32 with its radio
+  listening draws on the order of 100 mA, a bit less at 80 MHz (not yet measured on these boards). Think about a
+  day per 3000 mAh 18650, not a week.
+
+**What it can and can't do (honest)**
+
+- Detection happens **along link lines**, roughly **1–2 m either side** of the line between two units. Spots no
+  link crosses are blind: in the simulation the walker was flagged 77% of the time inside the ring, and the
+  estimate was off by about 5 m on average, because a 15 m ring has big gaps between links. More nodes, or
+  nodes across the middle, close the gaps.
+- **Link range depends on antennas.** PCB-antenna dev boards manage maybe 10–30 m between units outdoors (less
+  through walls and bodies). **External-antenna ESP32s (ESP32-WROOM-32U / -DA with a 2–5 dBi dipole) are recommended
+  for 30–100 m+ in the open**, mounted up high with a clear line of sight. The CYD's PCB antenna is the weakest
+  link: nodes it can't hear relay through the others.
+- The contact marker is a **guess from link geometry**, not a position. There is **no distance and no bearing**
+  beyond which mapped links are disturbed, and the map is only as good as your placement.
+- Wind in bushes, animals and cars on a road all move the signal. The adaptive baseline absorbs slow changes; it
+  can't tell a deer from a person.
+- Everything is on one channel. Busy 2.4 GHz neighbours raise the noise floor and cost packets.
+
+**Setup:** flash the CYD (`cyd`) and the nodes (`node`, or `helper` set to mode 3) with the same
+`CFG_PERIM_GROUP` / `CFG_PERIM_CHANNEL`. On the CYD, **SETUP > MODE PERIMETER > APPLY** (a helper in range
+follows). Power the nodes, wait ~25 s for each link to calibrate (keep the area quiet), then walk it. Node serial
+`status` prints its ID, hops, neighbours and every link score.
 
 ## Build and flash
 
 1. Install [PlatformIO](https://platformio.org/install) (`pip install platformio`).
 2. `cp include/csi_config.example.h include/csi_config.h` and edit it: the mode, your router's **fixed** channel,
    and the WiFi/hotspot passwords if you want pings and the dashboard. `csi_config.h` is gitignored: never commit it.
-3. Build both: `pio run` (envs `cyd` and `helper`).
+3. Build all: `pio run` (envs `cyd`, `helper` and `node`).
 4. Flash:
    - CYD: `pio run -e cyd -t upload --upload-port <CYD port>`
    - helper: `pio run -e helper -t upload --upload-port <helper port>`
+   - perimeter nodes: `pio run -e node -t upload --upload-port <node port>` (one per board)
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.1.0:
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.2.0:
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 17.8 % (58,440 B) | 52.4 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| helper | 13.9 % (45,476 B) | 59.0 % |
+| cyd | 21.0 % (68,792 B) | 54.5 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| helper | 14.1 % (46,364 B) | 60.4 % |
+| node | 14.0 % (46,020 B) | 60.0 % |
 
-PC unit tests for the DSP (no board needed): `test/host/run.sh`.
+The CYD allocates its big buffers on the heap only when needed: the HUD sprite (20 KB) while HUD is open, the
+waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER.
+
+PC unit tests for the DSP and perimeter code (no board needed): `test/host/run.sh`. It also builds the
+simulators (`sim_log`, `sim_perimeter`).
 
 ## Placement tips (they matter more than the code)
 
@@ -123,7 +193,16 @@ PC unit tests for the DSP (no board needed): `test/host/run.sh`.
 
 ## Using it
 
-- **Boot:** the JMSCNC splash, then MOTION. It says CALIBRATING for 30 s, so leave the room.
+- **Boot:** the JMSCNC splash, then HUD. It says CALIBRATING for 30 s, so leave the room.
+- **HUD:** the tactical view, in every mode. Units are dots (the CYD is the amber square, the router a triangle),
+  links are lines: grey when quiet, amber, orange, then red as their score climbs, with dots marching along a
+  disturbed link. A red corner-bracket target pings at the **contact estimate**, with a fading trail and an arrow
+  for direction of travel; the side panel shows CONTACT / CLEAR, the trend and the strength. In PERIMETER, PLACE
+  / RING arrange the map and each node shows its battery. The marker is link geometry, not range or bearing.
+
+  ![HUD perimeter render](docs/media/cyd-hud-perimeter-render.png)
+  *HUD in PERIMETER: RENDER of the SIMULATED ring, not a photo.* Router mode:
+  [render](docs/media/cyd-hud-classic-render.png) (DEMO values).
 - **WAVE:** live amplitude waterfall (52 subcarriers, newest at the top). Tap to cycle links. A healthy link shows
   steady stripes that ripple when someone moves.
 - **MOTION:** the state, a motion meter (the white mark is the threshold), per-link motion and static-change
@@ -186,6 +265,8 @@ python tools/csi_tool.py train room.log                         # offline zone a
 - **One person.** Two people in the room mix their signatures.
 - **ESP32 CSI** comes from cheap radios with AGC. Gain jumps are normalised out, but a nearby microwave, Bluetooth
   speaker or a busy neighbour on the same channel adds noise.
+- **PERIMETER sees link lines, not areas:** roughly 1–2 m either side of each link, no distance or bearing
+  beyond the link geometry, range set by antennas. Details in [PERIMETER MODE](#perimeter-mode).
 - **Not tested on hardware yet** (see below). Thresholds are educated guesses until a bench test.
 
 ## Privacy note
@@ -236,16 +317,33 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
     clears about 5 s after you're out of range. Note roughly how far from the line it first triggered (report
     it; it depends on your antennas and placement).
 
+**PERIMETER** (needs 3+ extra ESP32s; any count works)
+18. [ ] Same `CFG_PERIM_GROUP` and `CFG_PERIM_CHANNEL` in `csi_config.h`; flash `pio run -e node -t upload` on each
+    node. Node serial: `[node] ... id=XXXX group=... nbrs=0`, LED blinking fast (alone).
+19. [ ] CYD: SETUP > MODE PERIMETER > APPLY. Serial shows `PERIMETER base id ... group ...` (the group must match the
+    nodes'). HUD shows the CYD square; nodes pop in within a few seconds of power-up (LED slows to one blink / 2 s).
+20. [ ] Node `status`: each link goes from `(calibrating)` to a score around 0.3–0.9 after ~25 s of quiet.
+21. [ ] Walk between two nodes: that link turns orange/red, CONTACT pops, the marker sits on that line.
+    Walk across two crossing links: the marker should jump to the crossing.
+22. [ ] Carry one node out of the CYD's range (but in range of another node): it stays on the map, `hops` 2+.
+23. [ ] Flash one node with a different `CFG_PERIM_GROUP`: it never appears, and the others' `rejected` count rises.
+24. [ ] PLACE: move each node to its real spot; reboot the CYD; the placement is still there. RING restores the ring.
+25. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
+26. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
+    link range you get between nodes with your antennas (open field and through a wall).
+
 ## Project layout
 
 ```
-src/common/   portable DSP + sensing (csi_dsp, sensing), radio, settings, protocol
-src/cyd/      CYD firmware: engine, touch UI, web dashboard, board init
-src/helper/   helper firmware
+src/common/   portable DSP + sensing (csi_dsp, sensing), perimeter core (perimeter.*), radio,
+              perimeter node runtime (perim_node.*), settings, protocol
+src/cyd/      CYD firmware: engine, touch UI + HUD, perimeter base (perim_base.*), web dashboard, board init
+src/helper/   helper firmware (also the `node` env with -DCSI_NODE_ONLY)
 web/          dashboard page (gzipped into the firmware at build time)
 include/      csi_config.example.h (copy to csi_config.h)
-test/host/    PC unit tests + synthetic log generator
-tools/        csi_tool.py (log/plot/raw/train), make_media.py, demo_server.py, render_cyd_mock.py
+test/host/    PC unit tests, synthetic log generator, perimeter ring simulator
+tools/        csi_tool.py (log/plot/raw/train), make_media.py, render_perimeter.py, demo_server.py,
+              render_cyd_mock.py
 docs/devlog/  dated build notes (TEASER / DEEPDIVE)
 docs/media/   diagrams, simulated plots, renders (each labelled)
 ```
@@ -260,6 +358,7 @@ docs/media/   diagrams, simulated plots, renders (each labelled)
 | LLTF-only CSI config, gateway ping session, ESP-NOW broadcast + PHY rate (`src/common/csi_radio.cpp`) | [Espressif esp-csi](https://github.com/espressif/esp-csi) get-started examples | Apache-2.0 |
 | raw `CSI_DATA` serial layout | esp-csi / [ESP32-CSI-Tool](https://github.com/StevenMHernandez/ESP32-CSI-Tool) | Apache-2.0 / MIT |
 | Hampel + moving-variance approach (reference only, no code copied) | [ESPectre](https://github.com/francescopace/espectre) by Francesco Pace | GPL-3.0-only |
+| SipHash-2-4 (`src/common/perimeter.cpp`, written from the paper) | J.-P. Aumasson and D. J. Bernstein, reference design | CC0 / public domain |
 | promiscuous-capture pattern (queue out of the WiFi callback) | JMSCNC's own simian-radar | GPL-3.0 |
 | display library | [LovyanGFX](https://github.com/lovyan03/LovyanGFX) (fetched at build) | FreeBSD |
 
