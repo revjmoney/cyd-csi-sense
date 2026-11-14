@@ -857,12 +857,17 @@ void PerimMap::applyMetricLayout() {
     if (perimM <= 0 && nSideGot > 0) {
         perimM = 0;
         for (int k = 0; k < nSides; k++) perimM += sideM[k];
-        if (nr >= 3 && nSideGot == nSides && !usedMds) {
-            // regular-polygon estimate from the mean side (uncalibrated unless CAL/tape)
-            float mean = sumSide / nSideGot;
-            float apothem = (mean / (2.f * tanf(kPi / (float)nr)));
-            areaM2 = 0.5f * perimM * apothem;
-        }
+    }
+    // Regular-polygon estimate from the mean ring side. Used when MDS was not
+    // available, and also when MDS collapsed to a near-zero area (a 4-cycle
+    // of equal sides with no diagonals is under-constrained).
+    if (nr >= 3 && nSideGot == nSides && nSideGot > 0) {
+        float mean = sumSide / nSideGot;
+        float ringP = mean * (float)nr;
+        float apothem = mean / (2.f * tanf(kPi / (float)nr));
+        float regularA = 0.5f * ringP * apothem;
+        if (perimM <= 0) perimM = ringP;
+        if (areaM2 < regularA * 0.25f) areaM2 = regularA;
     }
     if (nr == 2 && nSideGot >= 1) {
         areaM2 = 0;
@@ -1026,7 +1031,10 @@ void PerimMap::tickGrid(uint32_t nowMs) {
 
     uint32_t dt = (lastGridMs_ == 0 || nowMs < lastGridMs_) ? 0 : (nowMs - lastGridMs_);
     lastGridMs_ = nowMs;
-    if (dt > 0) gridTick(cells, nCells, dt);
+    // Always classify, even on the first tick (dt=0 means no decay). Thresholds
+    // are below the geom-unit-test defaults so a single tripped link that is
+    // split across a typical 6x6 / pie grid still lights MOVEMENT.
+    gridTick(cells, nCells, dt, 0.12f, 0.08f);
 }
 
 // ---------------- layout shapes ----------------

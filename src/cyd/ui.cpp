@@ -977,8 +977,15 @@ static void drawHudPanel(const app::Snapshot& s) {
         tft.setTextColor(AMBER, BG);
         tft.drawString(b, x, kHudY + 44);
     }
-    // contact block
+    // contact block — also reflects grid cell hits so a lit grid is not shown as CLEAR
     int y = kHudY + 58;
+    int nMove = 0, nOcc = 0;
+    if (h.perimeter) {
+        for (int i = 0; i < s_pm.nCells; i++) {
+            if (s_pm.cells[i].state == perim::CELL_MOVE) nMove++;
+            else if (s_pm.cells[i].state == perim::CELL_OCCUPIED) nOcc++;
+        }
+    }
     if (h.contact) {
         bool blink = (millis() / 300) & 1;
         tft.fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
@@ -991,8 +998,27 @@ static void drawHudPanel(const app::Snapshot& s) {
         else snprintf(b, sizeof(b), "sig %s", h.trend > 0 ? "CLOSING" : h.trend < 0 ? "OPENING" : "STEADY");
         tft.drawString(b, x + w / 2 - 1, y + 20);
         bool locked = millis() - s_lockMs >= 600;
-        snprintf(b, sizeof(b), "%s x%.1f", locked ? "LOCK" : "ACQ.", h.strength);
+        if (nMove) snprintf(b, sizeof(b), "%s x%.1f MOVE", locked ? "LOCK" : "ACQ.", h.strength);
+        else snprintf(b, sizeof(b), "%s x%.1f", locked ? "LOCK" : "ACQ.", h.strength);
         tft.drawString(b, x + w / 2 - 1, y + 31);
+    } else if (nMove || h.hot) {
+        bool blink = (millis() / 220) & 1;
+        tft.fillRect(x, y, w - 2, 44, blink ? ORANGE : DORANGE);
+        tft.setFont(&fonts::Font2);
+        tft.setTextColor(BG);
+        tft.setTextDatum(textdatum_t::top_center);
+        tft.drawString("MOVEMENT", x + w / 2 - 1, y + 2);
+        tft.setFont(&fonts::Font0);
+        snprintf(b, sizeof(b), "%s", nMove ? "grid cells lit" : "hot links");
+        tft.drawString(b, x + w / 2 - 1, y + 22);
+    } else if (nOcc) {
+        tft.fillRect(x, y, w - 2, 44, DORANGE);
+        tft.setFont(&fonts::Font2);
+        tft.setTextColor(WHITE);
+        tft.setTextDatum(textdatum_t::top_center);
+        tft.drawString("OCCUPIED", x + w / 2 - 1, y + 2);
+        tft.setFont(&fonts::Font0);
+        tft.drawString("low motion est.", x + w / 2 - 1, y + 22);
     } else {
         tft.drawRect(x, y, w - 2, 44, GREY);
         tft.setFont(&fonts::Font2);

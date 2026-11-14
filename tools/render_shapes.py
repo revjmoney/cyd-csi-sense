@@ -31,24 +31,8 @@ def slot_xy(shape, n, slot):
 
 
 def expected(shape, n):
-    pairs = [(i, (i + 1) % n) for i in range(n)]
-    if shape == "square":
-        pairs += [(0, 2), (1, 3)]
-    elif shape == "octagon":
-        pairs += [(i, i + 4) for i in range(4)]
-        pairs += [(i, (i + 2) % 8) for i in range(8)]
-    elif shape == "circle" and n % 2 == 0:
-        pairs += [(i, i + n // 2) for i in range(n // 2)]
-        if n >= 5:
-            pairs += [(i, (i + 2) % n) for i in range(n)]
-    # unique
-    u = []
-    for a, b in pairs:
-        if a > b:
-            a, b = b, a
-        if (a, b) not in u:
-            u.append((a, b))
-    return u
+    # Complete graph: every pair is a tripwire (edges + interior chords).
+    return [(i, j) for i in range(n) for j in range(i + 1, n)]
 
 
 def shape_hud(shape, n, hot, name, wait=None):

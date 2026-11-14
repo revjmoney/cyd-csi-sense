@@ -144,6 +144,10 @@ static void testMapContact() {
     printf("contact: active %d at (%.0f, %.0f) links %d\n", m.contact.active, m.contact.x, m.contact.y, m.contact.nLinks);
     CHECK(m.contact.active);
     CHECK(fabsf(m.contact.x - 500) < 5 && fabsf(m.contact.y - 500) < 5);
+    int nMove = 0;
+    for (int i = 0; i < m.nCells; i++)
+        if (m.cells[i].state == CELL_MOVE) nMove++;
+    CHECK(m.nCells > 0 && nMove > 0);  // tripped diagonals light grid cells too
     // relayed / far-away node with no placement still gets a ring position
     m.touchNode(20, 0, 3, 0, t);
     m.update(t);
@@ -459,6 +463,35 @@ static void testElection() {
     printf("reclaim: original master took over again\n");
 }
 
+static void testAutoMetric() {
+    // Auto square (4 live units incl. the base), taped 4 m sides: area and
+    // perimeter must come out in metres, not stay blank.
+    PerimMap m;
+    m.reset(1);
+    m.touchNode(10, 0, 1, 0, 1000);
+    m.touchNode(20, 0, 1, 0, 1000);
+    m.touchNode(30, 0, 1, 0, 1000);
+    m.layout();
+    CHECK(m.resolved() == SHAPE_SQUARE);
+    CHECK(m.nSlots == 4);
+    uint16_t ring[4];
+    for (int s = 0; s < 4; s++) {
+        ring[s] = m.occupant(s);
+        CHECK(ring[s] != 0);
+    }
+    for (int s = 0; s < 4; s++)
+        CHECK(m.setTapeLink(ring[s], ring[(s + 1) % 4], 4.0f));
+    m.layout();
+    CHECK(m.metricReady);
+    CHECK(m.nSides == 4);
+    for (int s = 0; s < 4; s++) {
+        CHECK(m.sideTape[s]);
+        CHECK(fabsf(m.sideM[s] - 4.0f) < 0.05f);
+    }
+    CHECK(m.perimM > 14.0f && m.perimM < 18.0f);
+    CHECK(m.areaM2 > 12.0f && m.areaM2 < 20.0f);
+}
+
 int main() {
     srand(7);
     testSipHash();
@@ -472,6 +505,7 @@ int main() {
     testRingOrder();
     testAutoArrange();
     testAutoShapeAndCompleteGraph();
+    testAutoMetric();
     testElection();
     if (fails) { printf("\n%d perimeter test(s) FAILED\n", fails); return 1; }
     printf("\nall perimeter tests passed\n");

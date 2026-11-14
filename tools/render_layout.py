@@ -62,10 +62,14 @@ def caption(im, label):
     return out
 
 
-def draw_hud_base(title="PERIMETER"):
+def draw_hud_base(title="PERIMETER", status="CLEAR", contact=None):
     im, d = M.canvas()
     M.tabs(d, 0)
-    M.status(d, "n1 MASTER  id 00A1  group DEMO", "CLEAR")
+    if contact:
+        M.status(d, "n1 MASTER  id 00A1  group DEMO", contact=contact)
+    else:
+        rcol = M.RED if status == "CONTACT" else (M.ORANGE if status in ("MOVEMENT", "OCCUPIED") else M.TEXT)
+        M.status(d, "n1 MASTER  id 00A1  group DEMO", status, rcol)
     # map area
     M.rect(d, 0, 40, 200, 240, fill=BLK, outline=(30, 30, 30))
     return im, d
@@ -95,14 +99,34 @@ def draw_nodes_links(d, xy, links, hot=(), scores=None):
         M.text(d, (px, py + 8), f"n{i+1}", (140, 140, 140), M.font(M.MONO, 5.5), "mt")
 
 
-def panel_dims(d, shape="auto→sq", area="16.0 m2", peri="16.0 m", view="both"):
+def panel_dims(d, shape, n_units, n_links, n_hot=0, status="CLEAR",
+               area=None, peri=None, view="both", cal=False, strength=2.4):
     M.text(d, (204, 42), "PERIMETER", AMBER, M.font(M.SANS, 9))
-    M.text(d, (204, 58), "units 4/4 links 6", DIM, M.font(M.MONO, 5.5))
-    M.text(d, (204, 70), "hot links 1", (255, 140, 0), M.font(M.MONO, 5.5))
-    M.rect(d, 204, 88, 316, 132, outline=DIM)
-    M.text(d, (260, 100), "CLEAR", DIM, M.font(M.SANS, 10), "mm")
-    M.text(d, (204, 138), area + "  " + peri, (180, 180, 180), M.font(M.MONO, 5.5))
-    M.text(d, (204, 148), "est. +/- (RSSI/tape)", DIM, M.font(M.MONO, 5))
+    M.text(d, (204, 58), f"units {n_units}/{n_units} links {n_links}", DIM, M.font(M.MONO, 5.5))
+    hot_col = (255, 140, 0) if n_hot else DIM
+    M.text(d, (204, 70), f"hot links {n_hot}", hot_col, M.font(M.MONO, 5.5))
+    if status == "CONTACT":
+        M.rect(d, 204, 88, 316, 132, fill=RED)
+        M.text(d, (260, 96), "CONTACT", (240, 240, 240), M.font(M.SANS, 10), "mm")
+        M.text(d, (260, 112), "est. on links", (240, 240, 240), M.font(M.MONO, 5), "mm")
+        M.text(d, (260, 122), f"LOCK x{strength:.1f}", (240, 240, 240), M.font(M.MONO, 5), "mm")
+    elif status == "MOVEMENT":
+        M.rect(d, 204, 88, 316, 132, fill=AMBER)
+        M.text(d, (260, 100), "MOVEMENT", BLK, M.font(M.SANS, 10), "mm")
+        M.text(d, (260, 118), "grid cells lit", BLK, M.font(M.MONO, 5), "mm")
+    elif status == "OCCUPIED":
+        M.rect(d, 204, 88, 316, 132, fill=(154, 84, 0))
+        M.text(d, (260, 100), "OCCUPIED", (240, 240, 240), M.font(M.SANS, 10), "mm")
+        M.text(d, (260, 118), "low motion est.", (240, 240, 240), M.font(M.MONO, 5), "mm")
+    else:
+        M.rect(d, 204, 88, 316, 132, outline=DIM)
+        M.text(d, (260, 100), "CLEAR", DIM, M.font(M.SANS, 10), "mm")
+    if area and peri:
+        M.text(d, (204, 138), f"{area}  {peri}", (200, 200, 200), M.font(M.MONO, 5.5))
+        M.text(d, (204, 148), "est. +/- (RSSI/tape)" if cal else "uncal. est. +/-", DIM, M.font(M.MONO, 5))
+    else:
+        M.text(d, (204, 138), "range uncal. est.", DIM, M.font(M.MONO, 5.5))
+        M.text(d, (204, 148), "CAL at a known dist", DIM, M.font(M.MONO, 5))
     M.text(d, (204, 158), f"{shape}  {view}", DIM, M.font(M.MONO, 5.5))
     M.text(d, (204, 168), "grid approx./density", DIM, M.font(M.MONO, 5))
     M.text(d, (204, 178), "brg rel n1, not sense", DIM, M.font(M.MONO, 5))
@@ -111,18 +135,29 @@ def panel_dims(d, shape="auto→sq", area="16.0 m2", peri="16.0 m", view="both")
     M.button(d, 204, 212, 112, 24, "REBASELINE")
 
 
+def side_label(d, x, y, text, fill=AMBER, size=6):
+    """Amber label with a 1 px black halo so it stays readable on links and cells."""
+    f = M.font(M.MONO, size)
+    px, py = x * M.S, y * M.S
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)):
+        d.text((px + dx, py + dy), text, fill=(0, 0, 0), font=f, anchor="mm")
+    d.text((px, py), text, fill=fill, font=f, anchor="mm")
+
+
 def render_dims():
-    im, d = draw_hud_base()
     n, shape = 4, "square"
     xy = [slot_xy(shape, n, i) for i in range(n)]
     links = complete(n)
-    draw_nodes_links(d, xy, links, hot=[(0, 2)])
-    # side labels (est.)
+    hot = [(0, 2)]
+    im, d = draw_hud_base(status="CONTACT", contact=("CONTACT  est. on link map", "1 link  x2.4"))
+    draw_nodes_links(d, xy, links, hot=hot)
+    # side labels (est.) — amber + halo, not the dim caption colour
     for a, b, lab in [(0, 1, "4.0 m est."), (1, 2, "4.0 m est."), (2, 3, "4.1 m est."), (3, 0, "3.9 m est.")]:
         x0, y0 = map_xy(*xy[a])
         x1, y1 = map_xy(*xy[b])
-        M.text(d, ((x0 + x1) / 2, (y0 + y1) / 2), lab, DIM, M.font(M.MONO, 4.5), "mm")
-    panel_dims(d, "auto→square", "A 16.0 m2", "P 16.0 m")
+        side_label(d, (x0 + x1) / 2, (y0 + y1) / 2, lab, fill=(255, 210, 80), size=6)
+    panel_dims(d, "auto→square", n, len(links), n_hot=1, status="CONTACT",
+               area="A 16.0 m2", peri="P 16.0 m", cal=True)
     caption(im, "master map + dimensions  RENDER, not a photo  (DEMO / est. ±)").save(
         os.path.join(OUT, "cyd-hud-dims-render.png")
     )
@@ -193,10 +228,13 @@ def render_morph_gif():
 
 
 def frame_morph(xy, n, t, _final):
-    im, d = draw_hud_base()
+    n_live = len(xy)
+    n_links = n_live * (n_live - 1) // 2
     sh = auto_shape(n)
-    draw_nodes_links(d, xy, complete(len(xy)))
-    panel_dims(d, f"auto→{sh}", "A  --  ", "P  --  ")
+    im, d = draw_hud_base(status="CLEAR")
+    draw_nodes_links(d, xy, complete(n_live))
+    # morph frames have no CAL yet — same wording as the firmware when metricReady is false
+    panel_dims(d, f"auto→{sh}", n_live, n_links, n_hot=0, status="CLEAR")
     M.text(d, (10, 42), "AUTO morph (approx.)", DIM, M.font(M.MONO, 5))
     return caption(im, "Auto-shape morph  RENDER, not a photo  (DEMO)")
 
@@ -210,7 +248,7 @@ def cell_color(state, blink):
 
 
 def render_grid(kind, name, blink=False):
-    im, d = draw_hud_base()
+    im, d = draw_hud_base(status="CONTACT", contact=("CONTACT  est. on link map", "2 links  x2.4"))
     n, shape = 5, "pentagon"
     xy = [slot_xy(shape, n, i) for i in range(n)]
     links = complete(n)
@@ -263,11 +301,18 @@ def render_grid(kind, name, blink=False):
                     d.polygon(flat, outline=(50, 50, 50))
                 else:
                     d.polygon(flat, fill=col)
-    draw_nodes_links(d, xy, links, hot=[(0, 2), (1, 3)], scores={(0, 2): 2.4, (1, 3): 1.8})
-    panel_dims(d, "auto→pentagon", "A  --  ", "P  --  ", view="both")
+    # Same ring radius as the 4 m square in the dims render → pentagon sides ~3.3 m
+    side = 2 * 400.0 * math.sin(PI / 5) * (4.0 / (400.0 * math.sqrt(2)))
+    peri = 5 * side
+    area = 1.25 * side * side / math.tan(PI / 5)
+    hot = [(0, 2), (1, 3)]
+    draw_nodes_links(d, xy, links, hot=hot, scores={(0, 2): 2.4, (1, 3): 1.8})
+    panel_dims(d, "auto→pentagon", n, len(links), n_hot=len(hot), status="CONTACT",
+               area=f"A {area:.1f} m2", peri=f"P {peri:.1f} m", cal=True, view="both")
     M.text(d, (10, 42), f"GRID {kind}  approx.", DIM, M.font(M.MONO, 5))
-    label = f"{kind} grid mode  RENDER, not a photo  (DEMO / approx.)"
-    caption(im, label).save(os.path.join(OUT, name))
+    caption(im, f"{kind} grid mode  RENDER, not a photo  (DEMO / approx.)").save(
+        os.path.join(OUT, name)
+    )
     print("wrote", name)
     return im
 

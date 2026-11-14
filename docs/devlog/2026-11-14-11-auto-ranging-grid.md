@@ -45,3 +45,14 @@ Master serial and the dashboard also gained `units`, `bearing`, `cal`, `tape`, `
 Layout RENDERS (not photos, DEMO values) are in `docs/media/`: `cyd-hud-dims-render.png`, `cyd-node-range-render.png`, `cyd-auto-morph-render.gif`, `cyd-hud-grid-square-render.png`, `cyd-hud-grid-pie-render.png`.
 
 Host tests pass. Firmware builds are recorded in the README size table after `pio run`.
+
+## Follow-up (same day): panel / area / grid status
+
+A review of `cyd-hud-grid-pie-render.png` found a pentagon drawn with a side panel that still said "units 4/4 links 6", "A -- P --" and CLEAR. That copy was leftover demo state in `tools/render_layout.py` (hardcoded panel, dim edge labels). The script now takes counts, hot links, CONTACT/MOVEMENT and area/perimeter from the figure it actually drew. Shape HUD renders were also switched to the complete graph so they match the firmware tripwires.
+
+Checking the firmware against those symptoms also found two real bugs, now covered by host tests:
+
+- Auto area could come out as 0 when MDS was given only a ring of equal taped sides (a 4-cycle is under-constrained and can collapse). The map now falls back to the regular-polygon estimate when the MDS area is degenerate. Perimeter from the tapes was already fine.
+- Grid cells on the first `update()` never left IDLE, because `gridTick` was skipped when `dt` was 0, and a typical tripped link split across a 6×6 grid landed below the 0.4 movement threshold. Classification now always runs, and the working thresholds are 0.12 / 0.08 so a single trip still lights MOVEMENT. The HUD contact block also shows MOVEMENT or OCCUPIED from grid hits instead of CLEAR when cells are lit.
+
+These remain estimates. No hardware run.
