@@ -9,3 +9,5 @@ if [ -z "$CXX" ]; then
 fi
 $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/csi_dsp.cpp src/common/sensing.cpp test/host/test_dsp.cpp -o test/host/build/test_dsp -lm
 ./test/host/build/test_dsp
+# synthetic log generator for tools/csi_tool.py (optional)
+$CXX -std=gnu++17 -O2 -Isrc/common src/common/csi_dsp.cpp src/common/sensing.cpp test/host/sim_log.cpp -o test/host/build/sim_log -lm

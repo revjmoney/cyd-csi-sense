@@ -67,16 +67,24 @@ void LinkTracker::tick(const Bin* bin, uint32_t nowMs) {
         }
         motion_ = accA / kBands + 0.5f * accP / kPdBands;
     }
-    // static-profile deviation from the empty-room baseline
+    // static-profile deviation from the empty-room baseline: RMS of the 6 largest |z|.
+    // A body changes a few bands a lot; averaging over all 26 dims would dilute that.
     if (baselined_ && filled_ >= kProfileWin) {
-        float mean[kLinkDims];
+        float mean[kLinkDims], z2[kLinkDims];
         windowMean(kProfileWin, mean);
-        float acc = 0;
         for (int d = 0; d < kLinkDims; d++) {
             float z = (mean[d] - bpMean_[d]) / bpStd_[d];
-            acc += z * z;
+            z2[d] = z * z;
         }
-        dev_ = sqrtf(acc / kLinkDims);
+        constexpr int kTop = 6;
+        float acc = 0;
+        for (int k = 0; k < kTop; k++) {  // partial selection of the largest
+            int best = k;
+            for (int d = k + 1; d < kLinkDims; d++) if (z2[d] > z2[best]) best = d;
+            float t = z2[k]; z2[k] = z2[best]; z2[best] = t;
+            acc += z2[k];
+        }
+        dev_ = sqrtf(acc / kTop);
     }
     if (collecting_ && real) {
         if (filled_ >= kMotionWin) bm_.add(motion_);
@@ -231,7 +239,8 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
     if (maxRatio > 1.0f) { moving_ = true; lastMoveMs_ = nowMs; }
     else if (moving_ && nowMs - lastMoveMs_ > 2000) moving_ = false;
 
-    bool breathing = out_.breath.valid;
+    // breathing keeps a STILL person "present", but never wakes an EMPTY room by itself
+    bool breathing = out_.breath.valid && out_.state == Presence::Still;
     bool present = moving_ || maxDev > 1.0f || breathing || (nowMs - lastMoveMs_ < 5000);
     if (present) lastPresentMs_ = nowMs;
 
@@ -246,12 +255,14 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
         for (int l = 0; l < kNumLinks; l++) links[l].adapt(0.002f);  // ~50 s time constant at 10 Hz
     }
 
-    // breathing once a second, on the best link, only when nobody has moved for 15 s
+    // breathing once a second, on the best link, only when the whole 25.6 s FFT window is
+    // free of movement (a window that still holds the walk-in gives a bogus low rate)
     if (nowMs - lastBreathMs_ >= 1000) {
         lastBreathMs_ = nowMs;
         out_.breath = BreathResult();
         out_.breathLink = -1;
-        if (!moving_ && nowMs - lastMoveMs_ > 15000) {
+        const uint32_t kCleanMs = (uint32_t)(kHist * 1000 / kTickHz) + 500;
+        if (!moving_ && nowMs - lastMoveMs_ > kCleanMs) {
             int best = -1;
             float bestRate = 15.0f;  // need a real packet stream, beacons alone (~10/s) are too thin
             for (int l = 0; l < kNumLinks; l++) {
@@ -270,7 +281,7 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
                 }
             }
         }
-        if (!out_.breath.valid && nowMs - lastMoveMs_ < 15000) out_.bpmSmooth = 0;
+        if (!out_.breath.valid) out_.bpmSmooth = 0;
     }
     return out_;
 }

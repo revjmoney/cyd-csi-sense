@@ -24,6 +24,8 @@ void setup() {
     while (millis() - t0 < 2500) delay(10);
     ui::begin();
     web::begin();
+    char ip[20];
+    if (app::engineHasIp(ip, sizeof(ip))) Serial.printf("# dashboard: http://cyd-csi.local or http://%s\n", ip);
     Serial.printf("# heap free %u B, largest block %u B\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 }
 

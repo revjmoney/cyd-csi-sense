@@ -43,7 +43,7 @@ public:
     const float* lastAmp() const { return lastAmp_; }  // 52 normalised amplitudes
 
     float motion() const { return motion_; }      // raw moving-std score
-    float deviation() const { return dev_; }      // RMS z of 3 s profile vs empty room
+    float deviation() const { return dev_; }      // RMS of the 6 largest z: 3 s profile vs empty room
 
     // baseline: collect while calibrating, then freeze; adapt() nudges it while empty
     void baselineStart();

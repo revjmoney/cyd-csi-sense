@@ -35,8 +35,8 @@ These parts are NOT by JMSCNC and keep their own authors' licenses and notices:
   the LLTF-only CSI configuration and the "ping the router at a fixed rate" session from
   `examples/get-started/csi_recv_router`, the ESP-NOW sender setup and ESP-NOW PHY-rate choice from
   `examples/get-started/csi_send`, and the `CSI_DATA` raw serial line layout (so esp-csi's own
-  `csi_data_read_parse.py` can read our raw logs). Files: `src/helper/main.cpp`, `src/common/csi_radio.cpp`,
-  `src/cyd/serial_out.cpp`.
+  `csi_data_read_parse.py` can read our raw logs). Files: `src/common/csi_radio.cpp` (config, ping, ESP-NOW), `src/cyd/engine.cpp`
+  and `src/helper/main.cpp` (`CSI_DATA` lines).
 - **LovyanGFX** by lovyan03 and contributors, FreeBSD (2-clause BSD) license
   (https://github.com/lovyan03/LovyanGFX). Fetched by PlatformIO at build time, not stored in this repository.
 - **Arduino-ESP32** core and **ESP-IDF** by Espressif, LGPL-2.1+ / Apache-2.0. Fetched by PlatformIO, not stored here.
@@ -48,9 +48,10 @@ Used as reference only (ideas and published parameters, no code copied):
   No ESPectre code is included, so this repository stays GPL-3.0-or-later.
 - **ESP32-CSI-Tool** by Steven M. Hernandez, MIT (https://github.com/StevenMHernandez/ESP32-CSI-Tool): CSI buffer
   layout and logging conventions.
-- The CYD pin map and touch calibration constants match Rev. J. Money's own CYD projects
-  (`CYD-SINGLE-CELL-PET`, `axis-bbs`), which are by JMSCNC. Pin assignments are hardware facts of the
-  ESP32-2432S028R board.
+- **FluidDial** by Bart Dring (bdring), GPL-3.0 (https://github.com/bdring/FluidDial): the CYD panel/touch pin
+  map and the ILI9341-vs-ST7789 probe (read register 0xDA) that `src/cyd/board.cpp` uses came from FluidDial's
+  CYD support, by way of JMSCNC's own CYD-SINGLE-CELL-PET and axis-bbs `board.cpp`, which this file adapts.
+  (Those JMSCNC repositories are by the same author, GPL-3.0.)
 
 ## Your home, your data
 

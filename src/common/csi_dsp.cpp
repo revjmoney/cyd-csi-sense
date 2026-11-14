@@ -40,25 +40,32 @@ bool extractLltf(const int8_t* buf, int len, bool firstWordInvalid, PacketFeatur
     }
 
     // adjacent conjugate products: z = H[k+1] * conj(H[k])
+    // Index 25 is the jump from -1 to +1 across the dropped DC subcarrier: two steps, so it
+    // carries twice the timing-offset slope. It is left out of the slope estimate and
+    // de-rotated by the slope squared (found in the simulated phase plot: a spike at DC).
     constexpr int kDiffs = kSubcarriers - 1;
+    constexpr int kDcGap = 25;
     float zr[kDiffs], zi[kDiffs];
     float mr = 0, mi = 0;
     for (int i = 0; i < kDiffs; i++) {
         float ar = re[i + 1], ai = im[i + 1], br = re[i], bi = -im[i];
         zr[i] = ar * br - ai * bi;
         zi[i] = ar * bi + ai * br;
+        if (i == kDcGap) continue;
         float mag = sqrtf(zr[i] * zr[i] + zi[i] * zi[i]);
         if (mag > 1e-6f) { mr += zr[i] / mag; mi += zi[i] / mag; }  // unit-weighted circular mean
     }
     float mm = sqrtf(mr * mr + mi * mi);
     float cr = mm > 1e-6f ? mr / mm : 1.0f, ci = mm > 1e-6f ? -mi / mm : 0.0f;  // conj(mean dir)
+    float cr2 = cr * cr - ci * ci, ci2 = 2 * cr * ci;                           // its square
     int idx = 0;
     for (int b = 0; b < kPdBands; b++) {
         int n = (b < kPdBands - 1) ? 4 : kDiffs - 4 * (kPdBands - 1);  // 4,4,...,3
         float acc = 0;
         for (int j = 0; j < n; j++, idx++) {
-            float r = zr[idx] * cr - zi[idx] * ci;
-            float q = zr[idx] * ci + zi[idx] * cr;
+            float rr = idx == kDcGap ? cr2 : cr, ii = idx == kDcGap ? ci2 : ci;
+            float r = zr[idx] * rr - zi[idx] * ii;
+            float q = zr[idx] * ii + zi[idx] * rr;
             acc += atan2f(q, r);
         }
         out.pd[b] = acc / n;
