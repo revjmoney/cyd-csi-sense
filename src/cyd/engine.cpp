@@ -13,6 +13,7 @@
 
 #include "app_config.h"
 #include "perim_base.h"
+#include "perim_node.h"
 
 using namespace csi;
 
@@ -613,9 +614,22 @@ void engineSerialCommand(const char* line) {
         perimSetShape(perimShape(), v);
     } else if (!strcmp(line, "auto") || !strcmp(line, "ring")) {
         if (perimActive()) perimAutoLayout();
+    } else if (!strcmp(line, "units m")) { perimSetUnits(perim::UNIT_M); perim::nodeSetUnits(perim::UNIT_M); }
+    else if (!strcmp(line, "units ft")) { perimSetUnits(perim::UNIT_FT); perim::nodeSetUnits(perim::UNIT_FT); }
+    else if (!strncmp(line, "view ", 5)) {
+        const char* vname = line + 5;
+        if (!strcmp(vname, "links")) perimSetView(perim::VIEW_LINKS);
+        else if (!strcmp(vname, "grid")) perimSetView(perim::VIEW_GRID);
+        else perimSetView(perim::VIEW_BOTH);
+    } else if (!strcmp(line, "grid square")) {
+        perimSetGrid(perim::GRID_SQUARE, 0, 0, 0);
+    } else if (!strcmp(line, "grid pie")) {
+        perimSetGrid(perim::GRID_PIE, 0, 0, 0);
     } else {
-        unsigned id, sl, x, y;
+        unsigned id, sl, x, y, idb;
         char mac[24];
+        float d, rssi, deg;
+        int n;
         if (sscanf(line, "slot %x %u", &id, &sl) == 2) perimAssignSlot((uint16_t)id, (int)sl);
         else if (sscanf(line, "unslot %x", &id) == 1) perimAssignSlot((uint16_t)id, -1);
         else if (sscanf(line, "slotmac %23s %u", mac, &sl) == 2) {
@@ -627,10 +641,20 @@ void engineSerialCommand(const char* line) {
         else if (!strcmp(line, "display all on")) perimSetDisplays(0, true);
         else if (!strcmp(line, "display all off")) perimSetDisplays(0, false);
         else if (sscanf(line, "display %x %d", &id, &v) == 2) perimSetDisplays((uint16_t)id, v != 0);
+        else if (sscanf(line, "bearing %f", &deg) == 1) perimSetBearing(deg);
+        else if (sscanf(line, "orient %f", &deg) == 1) perim::nodeSetOrient(deg);
+        else if (sscanf(line, "cal %f %f", &d, &rssi) == 2) perimCalibrate(d, rssi);
+        else if (sscanf(line, "tape %x %x %f", &id, &idb, &d) == 3) perimSetTape((uint16_t)id, (uint16_t)idb, d);
+        else if (sscanf(line, "untape %x %x", &id, &idb) == 2) perimClearTape((uint16_t)id, (uint16_t)idb);
+        else if (sscanf(line, "gridn %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_SQUARE, (uint8_t)n, 0, 0);
+        else if (sscanf(line, "wedges %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_PIE, 0, (uint8_t)n, 0);
+        else if (sscanf(line, "rings %d", &n) == 1 && n >= 1) perimSetGrid(perimGridKind() == perim::GRID_PIE ? perim::GRID_PIE : perim::GRID_PIE, 0, 0, (uint8_t)n);
         else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | "
-                            "shape triangle|square|circle|octagon | circlen N | slot <idhex> N | unslot <idhex> | "
-                            "slotmac aa:bb:cc:dd:ee:ff N | auto | theme color|retro | display all on|off | "
-                            "display <idhex> 0|1 | factory");
+                            "shape auto|line|triangle|square|pentagon|hexagon|heptagon|octagon|circle | circlen N | "
+                            "slot <idhex> N | unslot <idhex> | slotmac aa:bb:cc:dd:ee:ff N | auto | "
+                            "units m|ft | bearing <deg> | orient <deg> | cal <m> <rssi> | tape <a> <b> <m> | "
+                            "grid square|pie | gridn N | wedges N | rings N | view links|grid|both | "
+                            "theme color|retro | display all on|off | display <idhex> 0|1 | factory");
     }
 }
 

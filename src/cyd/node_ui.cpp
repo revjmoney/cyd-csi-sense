@@ -186,58 +186,129 @@ void nodeUiLoop() {
         return;
     }
 
+    static int page = 0;
+    static uint32_t pageAt = 0;
+    static const BitTrans kPageTr[] = {BT_CRT, BT_BLINDS, BT_WIPE, BT_IRIS, BT_PIXEL, BT_GLITCH};
+    if (pageAt == 0) pageAt = now;
+    bool turn = now - pageAt >= 5000;
+    if (turn && !retroBusy()) {
+        retroCapture();
+        page = (page + 1) % 3;
+        pageAt = now;
+        retroPresent(kPageTr[(now / 5000) % 6]);
+    }
+
     retroClear();
-    // top brand
     fbText(s_fb, 2, 2, "JMSCNC", 1, true);
     fbHLine(s_fb, 0, kW, 11);
-    if (st.nodeNum) snprintf(line, sizeof(line), "NODE %u", st.nodeNum);
-    else snprintf(line, sizeof(line), "NODE --");
-    fbText(s_fb, 2, 14, line, 2, true);
 
-    const char* role = !st.nodeNum && now < kElectListenMs + 1000 ? "LISTENING.." : st.isMaster ? "MASTER" : "FOLLOWER";
-    fbText(s_fb, 2, 32, role, 1, true);
-    snprintf(line, sizeof(line), "id %04X", st.id);
-    fbText(s_fb, 90, 32, line, 1, true);
+    LayoutCache lc;
+    bool haveLay = nodeCopyLayout(lc);
+    Units u = nodeUnits();
+    const char* us = unitLenSuffix(u);
+    auto findRow = [&](uint16_t id, float& x, float& y) -> bool {
+        if (!haveLay) return false;
+        for (int k = 0; k < lc.n; k++)
+            if (lc.nodes[k].id == id) { x = lc.nodes[k].xcm / 100.f; y = lc.nodes[k].ycm / 100.f; return true; }
+        return false;
+    };
+    float mxm = 0, mym = 0;
+    bool haveMe = findRow(st.id, mxm, mym);
+    RangeModel rm = haveLay ? lc.range : RangeModel();
 
-    snprintf(line, sizeof(line), "NBRS %d", st.neighbors);
-    fbText(s_fb, 2, 46, line, 1, true);
-    snprintf(line, sizeof(line), "LINKS %d", nl);
-    fbText(s_fb, 70, 46, line, 1, true);
-    if (hot) {
-        snprintf(line, sizeof(line), "HOT %d", hot);
-        fbText(s_fb, 120, 46, line, 1, true);
+    if (page == 0) {
+        if (st.nodeNum) snprintf(line, sizeof(line), "NODE %u", st.nodeNum);
+        else snprintf(line, sizeof(line), "NODE --");
+        fbText(s_fb, 2, 14, line, 2, true);
+
+        const char* role = !st.nodeNum && now < kElectListenMs + 1000 ? "LISTENING.." : st.isMaster ? "MASTER" : "FOLLOWER";
+        fbText(s_fb, 2, 32, role, 1, true);
+        snprintf(line, sizeof(line), "id %04X", st.id);
+        fbText(s_fb, 90, 32, line, 1, true);
+
+        snprintf(line, sizeof(line), "NBRS %d", st.neighbors);
+        fbText(s_fb, 2, 46, line, 1, true);
+        snprintf(line, sizeof(line), "LINKS %d", nl);
+        fbText(s_fb, 70, 46, line, 1, true);
+        if (hot) {
+            snprintf(line, sizeof(line), "HOT %d", hot);
+            fbText(s_fb, 120, 46, line, 1, true);
+        } else {
+            fbText(s_fb, 120, 46, "QUIET", 1, true);
+        }
+        float r = rssiN ? rssiSum / rssiN : -90;
+        int segs = (int)((r + 90) / 10);
+        if (segs < 0) segs = 0;
+        if (segs > 6) segs = 6;
+        fbText(s_fb, 2, 58, "SIG", 1, true);
+        for (int i = 0; i < 6; i++) {
+            int bh = 3 + i * 2;
+            int x = 28 + i * 8, y = 68 - bh;
+            if (i < segs) fbFill(s_fb, x, y, 6, bh, true);
+            else fbFrame(s_fb, x, y, 6, bh);
+        }
+        int breath = 20 + (int)(18 * (0.5f + 0.5f * sinf(now / 400.0f)));
+        int fill = peak > 0 ? (int)(breath * (peak > 4 ? 1 : peak / 4)) : breath / 6;
+        fbBar(s_fb, 80, 60, 70, 8, fill);
+
+        uint32_t up = now / 1000;
+        snprintf(line, sizeof(line), "UP %02u:%02u:%02u", (unsigned)(up / 3600), (unsigned)((up / 60) % 60),
+                 (unsigned)(up % 60));
+        fbText(s_fb, 2, 96, line, 1, true);
+        if ((now / 400) & 1) fbSet(s_fb, 2 + textW(line, 1) + 2, 102);
+    } else if (page == 1) {
+        fbText(s_fb, 2, 14, "DIST", 2, true);
+        fbText(s_fb, 70, 20, rm.calibrated ? "est. +/-" : "uncal. est. +/-", 1, true);
+        int row = 0;
+        for (int i = 0; i < nl && row < 6; i++) {
+            LinkRange lr = linkRange(st.id, lv[i].id, lv[i].rssi, rm, nullptr, 0);
+            float px, py, d = 0;
+            bool haveP = findRow(lv[i].id, px, py);
+            if (haveMe && haveP) d = sqrtf((px - mxm) * (px - mxm) + (py - mym) * (py - mym));
+            else if (lr.valid) d = lr.meters;
+            else continue;
+            uint8_t num = 0;
+            if (haveLay) {
+                for (int k = 0; k < lc.n; k++)
+                    if (lc.nodes[k].id == lv[i].id) num = lc.nodes[k].nodeNum;
+            }
+            if (num) snprintf(line, sizeof(line), "n%u  %.1f %s %s", num, toDispLen(d, u), us,
+                              lr.tape ? "tape" : (lr.calibrated || (haveMe && haveP && rm.calibrated) ? "" : "+/-"));
+            else snprintf(line, sizeof(line), "%04X %.1f %s", lv[i].id, toDispLen(d, u), us);
+            fbText(s_fb, 2, 36 + row * 10, line, 1, true);
+            row++;
+        }
+        if (!row) fbText(s_fb, 2, 36, "no ranges yet", 1, true);
     } else {
-        fbText(s_fb, 120, 46, "QUIET", 1, true);
+        fbText(s_fb, 2, 14, "BRG", 2, true);
+        fbText(s_fb, 60, 16, "rel n1, not sensing", 1, true);
+        int row = 0;
+        if (!haveMe) {
+            fbText(s_fb, 2, 36, "waiting for layout", 1, true);
+        } else {
+            for (int i = 0; i < nl && row < 6; i++) {
+                float px, py;
+                if (!findRow(lv[i].id, px, py)) continue;
+                float ang = atan2f(py - mym, px - mxm) * 180.f / 3.14159265f - nodeOrient();
+                while (ang < 0) ang += 360;
+                while (ang >= 360) ang -= 360;
+                uint8_t num = 0;
+                for (int k = 0; k < lc.n; k++)
+                    if (lc.nodes[k].id == lv[i].id) num = lc.nodes[k].nodeNum;
+                if (num) snprintf(line, sizeof(line), "n%u  %.0f deg", num, ang);
+                else snprintf(line, sizeof(line), "%04X %.0f deg", lv[i].id, ang);
+                fbText(s_fb, 2, 36 + row * 10, line, 1, true);
+                row++;
+            }
+            if (!row) fbText(s_fb, 2, 36, "no neighbours yet", 1, true);
+        }
     }
-    // signal bars from mean RSSI (-90..-30)
-    float r = rssiN ? rssiSum / rssiN : -90;
-    int segs = (int)((r + 90) / 10);
-    if (segs < 0) segs = 0;
-    if (segs > 6) segs = 6;
-    fbText(s_fb, 2, 58, "SIG", 1, true);
-    for (int i = 0; i < 6; i++) {
-        int bh = 3 + i * 2;
-        int x = 28 + i * 8, y = 68 - bh;
-        if (i < segs) fbFill(s_fb, x, y, 6, bh, true);
-        else fbFrame(s_fb, x, y, 6, bh);
-    }
-    // breathing "scope" of the peak score, LFD3K-SM style
-    int breath = 20 + (int)(18 * (0.5f + 0.5f * sinf(now / 400.0f)));
-    int fill = peak > 0 ? (int)(breath * (peak > 4 ? 1 : peak / 4)) : breath / 6;
-    fbBar(s_fb, 80, 60, 70, 8, fill);
-
-    uint32_t up = now / 1000;
-    snprintf(line, sizeof(line), "UP %02u:%02u:%02u", (unsigned)(up / 3600), (unsigned)((up / 60) % 60),
-             (unsigned)(up % 60));
-    fbText(s_fb, 2, 96, line, 1, true);
-    if ((now / 400) & 1) fbSet(s_fb, 2 + textW(line, 1) + 2, 102);  // blinking cursor
 
     int mx = 4 + (int)((now / 40) % (kW - 16));
     retroMascot(s_fb, mx, 110, now);
     fbText(s_fb, 110, 112, "CSI-SENSE", 1, true);
 
     if (untrip) retroPresent(BT_CRT);
-    // crawl is built into the blit (dim alternate rows)
     retroBlit();
 }
 

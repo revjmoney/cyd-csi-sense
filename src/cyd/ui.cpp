@@ -9,6 +9,7 @@
 #include "ui.h"
 
 #include <Arduino.h>
+#include <math.h>
 #include <string.h>
 
 #include "board.h"
@@ -606,8 +607,8 @@ static void touchZones(int x, int y, const app::Snapshot& s) {
 // Tactical map of every unit and link, black / orange / grey / red. In ROUTER / HOTSPOT /
 // STANDALONE it shows the AP, CYD and helper links; in PERIMETER the chosen shape (triangle, square, circle or octagon). Links
 // light amber -> orange -> red with their motion score; the contact marker is an estimate
-// from the disturbed link lines (crossings / midpoints). Link geometry only: no range, no
-// bearing. Drawn into a 4-bit palette sprite (20 KB, allocated only while HUD is open).
+// from the disturbed link lines (crossings / midpoints). RSSI ranges are estimates;
+// layout bearing is relative to node 1, not sensing. Grid cells are approximate. Drawn into a 4-bit palette sprite (20 KB, allocated only while HUD is open).
 static lgfx::LGFX_Sprite s_hud(&tft);
 static constexpr int kHudX = 0, kHudY = kTabH + 16, kHudW = 200, kHudH = 200;
 enum HudPal : uint8_t { H_BG, H_GRID, H_GREY2, H_GREY, H_LGREY, H_WHITE, H_DORANGE, H_AMBER, H_ORANGE, H_ORED, H_RED,
@@ -660,7 +661,8 @@ static void buildHud(const app::Snapshot& s) {
             const perim::MapNode& m = s_pm.nodes[i];
             if (!m.used) continue;
             idx[i] = h.nn;
-            h.n[h.nn++] = {m.x, m.y, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0), m.lastMs && now - m.lastMs < 10000, m.vbat,
+            int16_t px = m.hadPos ? m.dx : m.x, py = m.hadPos ? m.dy : m.y;
+            h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0), m.lastMs && now - m.lastMs < 10000, m.vbat,
                            m.hops, nullptr};
         }
         for (auto& L : s_pm.links) {
@@ -778,6 +780,67 @@ static void drawHudMap() {
         s_hud.drawFastHLine(dx > 0 ? x0 : x0 - 9, y0, 10);
         s_hud.drawFastVLine(x0, dy > 0 ? y0 : y0 - 9, 10);
     }
+    auto drawGridCells = [&]() {
+        if (!h.perimeter || s_pm.view == perim::VIEW_LINKS || s_pm.nCells <= 0) return;
+        const perim::GridCfg& g = s_pm.grid;
+        uint32_t blink = (t / 220) & 1;
+        for (int i = 0; i < s_pm.nCells; i++) {
+            const perim::GridCell& c = s_pm.cells[i];
+            uint8_t col = H_GRID;
+            if (c.state == perim::CELL_MOVE) col = blink ? H_ORED : H_ORANGE;
+            else if (c.state == perim::CELL_OCCUPIED) col = H_DAMBER;
+            else if (s_pm.view == perim::VIEW_LINKS) continue;
+            else col = H_GRID;
+            if (c.state == perim::CELL_IDLE && s_pm.view == perim::VIEW_BOTH) {
+                // faint outline only
+            }
+            s_hud.setColor(col);
+            if (g.kind == perim::GRID_SQUARE) {
+                int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
+                while (d * d > perim::kMaxGridCells) d--;
+                float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
+                if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
+                if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
+                float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
+                int rx = hx(x0 + c.a * cw), ry = hy(y0 + c.b * ch);
+                int rw = hx(x0 + (c.a + 1) * cw) - rx, rh = hy(y0 + (c.b + 1) * ch) - ry;
+                if (rw < 2) rw = 2;
+                if (rh < 2) rh = 2;
+                if (c.state == perim::CELL_IDLE) s_hud.drawRect(rx, ry, rw, rh);
+                else s_hud.fillRect(rx, ry, rw, rh);
+            } else {
+                int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
+                int R = g.nRing < 1 ? 1 : (int)g.nRing;
+                while (W * R > perim::kMaxGridCells && R > 1) R--;
+                float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
+                                    fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
+                if (maxR < 1) maxR = 1;
+                float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
+                float a0 = (c.a / (float)W) * 2 * 3.14159265f;
+                float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
+                const int S = 5;
+                auto pt = [&](float rad, float ang, int& x, int& y) {
+                    x = hx(g.cx + rad * cosf(ang));
+                    y = hy(g.cy + rad * sinf(ang));
+                };
+                for (int s = 0; s < S; s++) {
+                    float t0 = a0 + (a1 - a0) * s / (float)S;
+                    float t1 = a0 + (a1 - a0) * (s + 1) / (float)S;
+                    int x0, y0, x1, y1, x2, y2, x3, y3;
+                    pt(r0, t0, x0, y0); pt(r0, t1, x1, y1);
+                    pt(r1, t1, x2, y2); pt(r1, t0, x3, y3);
+                    if (c.state == perim::CELL_IDLE) {
+                        s_hud.drawLine(x3, y3, x2, y2);
+                        s_hud.drawLine(x0, y0, x1, y1);
+                    } else {
+                        s_hud.fillTriangle(x0, y0, x1, y1, x2, y2);
+                        s_hud.fillTriangle(x0, y0, x2, y2, x3, y3);
+                    }
+                }
+            }
+        }
+    };
+    drawGridCells();
     // idle pulse from the base every 2.5 s (a heartbeat, not a sweep)
     for (int i = 0; i < h.nn; i++) {
         if (h.n[i].kind != 1) continue;
@@ -785,7 +848,8 @@ static void drawHudMap() {
         if (r > 4 && r < 130) { s_hud.setColor(r < 70 ? H_DORANGE : H_OGLOW); s_hud.drawCircle(hx(h.n[i].x), hy(h.n[i].y), r); }
     }
     // links: quiet = thin grey, disturbed = thick, amber -> red, with marching dots
-    for (int i = 0; i < h.nl; i++) {
+    // every measured or expected pair is a tripwire (edges + interior chords)
+    for (int i = 0; i < h.nl && !(h.perimeter && s_pm.view == perim::VIEW_GRID); i++) {
         const HudLink& L = h.l[i];
         int x0 = hx(h.n[L.a].x), y0 = hy(h.n[L.a].y), x1 = hx(h.n[L.b].x), y1 = hy(h.n[L.b].y);
         uint8_t c = linkColor(L.s);
@@ -940,21 +1004,33 @@ static void drawHudPanel(const app::Snapshot& s) {
     tft.setFont(&fonts::Font0);
     tft.setTextDatum(textdatum_t::top_left);
     tft.setTextColor(GREY, BG);
-    tft.drawString("link lines only:", x, y + 56);
-    tft.drawString("no range/bearing", x, y + 66);
     if (h.perimeter) {
-        snprintf(b, sizeof(b), "%s", perim::shapeName(s_pm.shape));
+        const char* us = perim::unitLenSuffix(s_pm.units);
+        const char* ua = perim::unitAreaSuffix(s_pm.units);
+        if (s_pm.metricReady) {
+            snprintf(b, sizeof(b), "A %.1f %s  P %.1f %s",
+                     perim::toDispArea(s_pm.areaM2, s_pm.units), ua,
+                     perim::toDispLen(s_pm.perimM, s_pm.units), us);
+            tft.drawString(b, x, y + 56);
+            tft.drawString(s_pm.metricCalibrated ? "est. +/- (RSSI/tape)" : "uncal. est. +/-", x, y + 66);
+        } else {
+            tft.drawString("range uncal. est.", x, y + 56);
+            tft.drawString("CAL at a known dist", x, y + 66);
+        }
+        const char* vn = s_pm.view == perim::VIEW_LINKS ? "links" : s_pm.view == perim::VIEW_GRID ? "grid" : "both";
+        snprintf(b, sizeof(b), "%s %s", s_pm.shape == perim::SHAPE_AUTO ? "auto" : perim::shapeName(s_pm.shape), vn);
         tft.drawString(b, x, y + 77);
+        tft.drawString("grid approx./density", x, y + 87);
+        tft.drawString("brg rel n1, not sense", x, y + 97);
         if (s_pm.waiting()) {
             tft.setTextColor(AMBER, BG);
-            snprintf(b, sizeof(b), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
-        } else {
-            snprintf(b, sizeof(b), "id %04X n%u", app::perimSelfId(), app::perimNodeNum());
+            snprintf(b, sizeof(b), "waiting %d live", s_pm.liveCount());
+            tft.drawString(b, x, y + 107);
+            tft.setTextColor(GREY, BG);
         }
-        tft.drawString(b, x, y + 87);
-        tft.setTextColor(GREY, BG);
-        tft.drawString("auto pos. approx.", x, y + 97);
         const char* pl = s_hp == HP_IDLE ? "PLACE" : s_hp == HP_PICK ? "PICK.." : "TAP MAP";
+        button(x, 156, 56, 22, s_pm.units == perim::UNIT_FT ? "FT" : "M", GREY);
+        button(x + 60, 156, 54, 22, "VIEW", GREY);
         button(x, 184, 56, 24, pl, s_hp == HP_IDLE ? AMBER : RED, s_hp != HP_IDLE);
         button(x + 60, 184, 54, 24, "AUTO", GREY);
         button(x, 212, 114, 24, "REBASELINE", AMBER);
@@ -990,7 +1066,12 @@ static void drawHud(const app::Snapshot& s) {
 
 static void touchHud(int x, int y) {
     const int px = 204;
-    if (s_h.perimeter && hit(x, y, px, 184, 56, 24)) { s_hp = s_hp == HP_IDLE ? HP_PICK : HP_IDLE; s_hpSel = -1; }
+    if (s_h.perimeter && hit(x, y, px, 156, 56, 22)) {
+        app::perimSetUnits(app::perimUnits() == perim::UNIT_M ? perim::UNIT_FT : perim::UNIT_M);
+    } else if (s_h.perimeter && hit(x, y, px + 60, 156, 54, 22)) {
+        int v = ((int)app::perimView() + 1) % 3;
+        app::perimSetView((perim::MapView)v);
+    } else if (s_h.perimeter && hit(x, y, px, 184, 56, 24)) { s_hp = s_hp == HP_IDLE ? HP_PICK : HP_IDLE; s_hpSel = -1; }
     else if (s_h.perimeter && hit(x, y, px + 60, 184, 54, 24)) { app::perimRingLayout(); s_hp = HP_IDLE; }
     else if (hit(x, y, px, 212, 114, 24)) app::engineRebaseline();
     else if (hit(x, y, kHudX, kHudY, kHudW, kHudH) && s_hp != HP_IDLE) {
@@ -1155,15 +1236,62 @@ void loop() {
             fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
             if (s_pm.waiting()) {
                 char wt[24];
-                snprintf(wt, sizeof(wt), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
+                snprintf(wt, sizeof(wt), "waiting %d live", s_pm.liveCount());
                 fbText(f, 2, 12, wt, 1, true);
             } else {
-                fbText(f, 2, 12, perim::shapeName(s_pm.shape), 1, true);
-                fbText(f, 70, 12, "auto pos. approx.", 1, true);
+                char wt[28];
+                const char* sh = s_pm.shape == perim::SHAPE_AUTO ? "auto" : perim::shapeName(s_pm.shape);
+                if (s_pm.metricReady)
+                    snprintf(wt, sizeof(wt), "%s P%.1f%s", sh,
+                             perim::toDispLen(s_pm.perimM, s_pm.units), perim::unitLenSuffix(s_pm.units));
+                else
+                    snprintf(wt, sizeof(wt), "%s uncal. est.", sh);
+                fbText(f, 2, 12, wt, 1, true);
             }
             auto X = [&](float u) { return 4 + (int)(u * 100 / perim::kMapSize); };
             auto Y = [&](float u) { return 22 + (int)(u * 90 / perim::kMapSize); };
-            for (int i = 0; i < s_h.nl; i++) {
+            if (s_pm.view != perim::VIEW_LINKS) {
+                uint32_t blink = (millis() / 220) & 1;
+                const perim::GridCfg& g = s_pm.grid;
+                for (int i = 0; i < s_pm.nCells; i++) {
+                    const perim::GridCell& c = s_pm.cells[i];
+                    bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
+                    if (!lit && c.state != perim::CELL_IDLE) continue;
+                    if (g.kind != perim::GRID_SQUARE) continue;  // pie filled below
+                    int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
+                    float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
+                    if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
+                    if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
+                    float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
+                    int rx = X(x0 + c.a * cw), ry = Y(y0 + c.b * ch);
+                    int rw = X(x0 + (c.a + 1) * cw) - rx, rh = Y(y0 + (c.b + 1) * ch) - ry;
+                    if (rw < 2) rw = 2;
+                    if (rh < 2) rh = 2;
+                    if (c.state == perim::CELL_IDLE) fbFrame(f, rx, ry, rw, rh);
+                    else if (lit) fbFill(f, rx, ry, rw, rh, true);
+                }
+                if (g.kind == perim::GRID_PIE) {
+                    for (int i = 0; i < s_pm.nCells; i++) {
+                        const perim::GridCell& c = s_pm.cells[i];
+                        bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
+                        int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
+                        int R = g.nRing < 1 ? 1 : (int)g.nRing;
+                        float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
+                                            fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
+                        if (maxR < 1) maxR = 1;
+                        float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
+                        float a0 = (c.a / (float)W) * 2 * 3.14159265f;
+                        float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
+                        int ox = X(g.cx + r1 * cosf((a0 + a1) * 0.5f));
+                        int oy = Y(g.cy + r1 * sinf((a0 + a1) * 0.5f));
+                        int ix = X(g.cx + r0 * cosf((a0 + a1) * 0.5f));
+                        int iy = Y(g.cy + r0 * sinf((a0 + a1) * 0.5f));
+                        if (c.state == perim::CELL_IDLE) fbSet(f, ox, oy);
+                        else if (lit) fbLine(f, ix, iy, ox, oy, true);
+                    }
+                }
+            }
+            for (int i = 0; i < s_h.nl && s_pm.view != perim::VIEW_GRID; i++) {
                 int x0 = X(s_h.n[s_h.l[i].a].x), y0 = Y(s_h.n[s_h.l[i].a].y);
                 int x1 = X(s_h.n[s_h.l[i].b].x), y1 = Y(s_h.n[s_h.l[i].b].y);
                 fbLine(f, x0, y0, x1, y1, true);

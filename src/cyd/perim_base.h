@@ -35,4 +35,17 @@ void perimSetDisplays(uint16_t target, bool on);  // 0 = all
 bool perimDisplaysOn();                           // last "all" command (default on)
 bool perimNodeDisplayOn(uint16_t id);             // per-node, falls back to all
 
+// Ranging, grid and units (persisted). RSSI figures are estimates.
+void perimSetUnits(csi::perim::Units u);
+csi::perim::Units perimUnits();
+void perimSetBearing(float deg);
+float perimBearing();
+void perimCalibrate(float dMeters, float rssiAtD);
+void perimSetTape(uint16_t a, uint16_t b, float meters);
+void perimClearTape(uint16_t a, uint16_t b);
+void perimSetGrid(csi::perim::GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing);
+void perimSetView(csi::perim::MapView v);
+csi::perim::MapView perimView();
+csi::perim::GridKind perimGridKind();
+
 }  // namespace app

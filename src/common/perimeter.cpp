@@ -93,6 +93,11 @@ uint8_t openFrame(const uint8_t* buf, size_t len, const GroupKey& g) {
         if (n > kMaxEntries || len != summarySize(n)) return 0;
     } else if (h.type == PT_CTRL) {
         if (len != sizeof(PCtrl)) return 0;
+    } else if (h.type == PT_LAYOUT) {
+        if (len < sizeof(PLayoutHead) + 8) return 0;
+        PLayoutHead lh;
+        memcpy(&lh, buf, sizeof(lh));
+        if (lh.n > kMaxNodes || len != layoutSize(lh.n)) return 0;
     } else {
         return 0;
     }
@@ -332,8 +337,14 @@ void PerimMap::ingest(const PSummaryHead& h, const PEntry* e, uint32_t nowMs) {
 void PerimMap::place(uint16_t id, int x, int y) {
     int i = findNode(id);
     if (i < 0) return;
-    nodes[i].x = (int16_t)(x < 0 ? 0 : x > kMapSize ? kMapSize : x);
-    nodes[i].y = (int16_t)(y < 0 ? 0 : y > kMapSize ? kMapSize : y);
+    int16_t nx = (int16_t)(x < 0 ? 0 : x > kMapSize ? kMapSize : x);
+    int16_t ny = (int16_t)(y < 0 ? 0 : y > kMapSize ? kMapSize : y);
+    nodes[i].x = nx;
+    nodes[i].y = ny;
+    nodes[i].dx = nx;
+    nodes[i].dy = ny;
+    nodes[i].hadPos = true;
+    nodes[i].morphMs = 0;
     nodes[i].placed = true;
 }
 
@@ -354,12 +365,27 @@ int PerimMap::linkCount() const {
 }
 
 
-int PerimMap::slotCount() const { return shapeSlotCount(shape, circleN); }
+int PerimMap::slotCount() const {
+    if (shape == SHAPE_AUTO) {
+        int n = nSlots > 0 ? (int)nSlots : liveCount();
+        return n < 2 ? 2 : n;
+    }
+    return shapeSlotCount(shape, circleN);
+}
 int PerimMap::needCount() const { return shapeNeedCount(shape, circleN); }
 int PerimMap::readyCount() const {
     int c = 0;
     for (auto& n : nodes) if (n.used && n.id != baseId) c++;
     return c;
+}
+int PerimMap::liveCount() const {
+    int c = 0;
+    for (auto& n : nodes) if (n.used) c++;
+    return c;
+}
+bool PerimMap::waiting() const {
+    if (shape == SHAPE_AUTO) return liveCount() < 2;
+    return readyCount() < needCount();
 }
 
 void PerimMap::setShape(LayoutShape s, int n) {
@@ -417,7 +443,9 @@ uint16_t PerimMap::occupant(int slot) const {
 
 int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
     uint8_t sa[kMaxLinks], sb[kMaxLinks];
-    int n = shapeExpectedPairs(shape, nSlots > 0 ? nSlots : circleN, sa, sb, kMaxLinks);
+    int nArg = nSlots > 0 ? (int)nSlots : (shape == SHAPE_AUTO ? liveCount() : (int)circleN);
+    LayoutShape s = (shape == SHAPE_AUTO) ? SHAPE_AUTO : shape;
+    int n = shapeExpectedPairs(s, nArg, sa, sb, kMaxLinks);
     int o = 0;
     for (int i = 0; i < n && o < max; i++) {
         a[o] = occupant(sa[i]);
@@ -427,43 +455,67 @@ int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
     return o;
 }
 
-// Shape slots: the base stays in the middle unless it has a manual slot or freeform
-// position. Unlocked nodes are auto-arranged in RSSI ring order (fallback: id/MAC
-// order). Positions from auto-arrange are approximate.
+// Snap or start a 1 s morph toward a new logical map position. Manual freeform
+// (placed) and manual slot-locked nodes are left where they are by the caller.
+static void setLogical(MapNode& n, int16_t x, int16_t y) {
+    if (n.placed) return;
+    if (!n.hadPos) {
+        n.x = n.dx = x;
+        n.y = n.dy = y;
+        n.hadPos = true;
+        n.morphMs = 0;
+        return;
+    }
+    if (n.x != x || n.y != y) {
+        n.mx0 = n.dx;
+        n.my0 = n.dy;
+        n.morphMs = 1;  // pending; tickMorph stamps the clock
+    }
+    n.x = x;
+    n.y = y;
+}
+
+// Shape slots. Explicit shapes keep the base in the middle unless it has a
+// manual slot or freeform position. Auto places every live node, including the
+// base, as a vertex of the count-derived polygon. Unlocked nodes are
+// auto-arranged in RSSI ring order (fallback: id/MAC order). Positions from
+// auto-arrange are approximate; applyMetricLayout may then fit RSSI/tape MDS.
 void PerimMap::layout() {
     layoutDirty = false;
-    int locked = 0, autos = 0;
+    const bool autoMode = (shape == SHAPE_AUTO);
+    int locked = 0, autos = 0, live = 0;
     int autoIdx[kMaxNodes];
     uint16_t autoIds[kMaxNodes];
     for (int i = 0; i < kMaxNodes; i++) {
         if (!nodes[i].used) continue;
+        live++;
         if (nodes[i].slotLocked) locked++;
         else if (nodes[i].placed) continue;
-        else if (nodes[i].id == baseId) continue;
+        else if (!autoMode && nodes[i].id == baseId) continue;
         else {
             autoIdx[autos] = i;
             autoIds[autos] = nodes[i].id;
             autos++;
         }
     }
-    int want = shapeNeedCount(shape, circleN);
-    int live = locked + autos;
+    resolvedShape_ = resolvedShape(shape, live);
+    int want = autoMode ? (live < 2 ? 2 : live) : shapeNeedCount(shape, circleN);
     int ns = want;
-    if (shape == SHAPE_CIRCLE && live > ns) ns = live;
+    if (!autoMode && shape == SHAPE_CIRCLE && (locked + autos) > ns) ns = locked + autos;
     if (ns < 1) ns = want;
+    if (ns > kMaxNodes) ns = kMaxNodes;
     nSlots = (uint8_t)ns;
-    for (int s = 0; s < ns; s++) shapeSlotXY(shape, ns, s, &slotX[s], &slotY[s]);
+    LayoutShape draw = autoMode ? resolvedShape_ : shape;
+    for (int s = 0; s < ns; s++) shapeSlotXY(draw, ns, s, &slotX[s], &slotY[s]);
 
     int bi = findNode(baseId);
-    if (bi >= 0 && nodes[bi].slotLocked && nodes[bi].slot >= 0 && nodes[bi].slot < ns) {
-        if (!nodes[bi].placed) {
-            nodes[bi].x = slotX[nodes[bi].slot];
-            nodes[bi].y = slotY[nodes[bi].slot];
+    if (!autoMode) {
+        if (bi >= 0 && nodes[bi].slotLocked && nodes[bi].slot >= 0 && nodes[bi].slot < ns) {
+            if (!nodes[bi].placed) setLogical(nodes[bi], slotX[nodes[bi].slot], slotY[nodes[bi].slot]);
+        } else if (bi >= 0 && !nodes[bi].placed) {
+            setLogical(nodes[bi], (int16_t)(kMapSize / 2), (int16_t)(kMapSize / 2));
+            nodes[bi].slot = -1;
         }
-    } else if (bi >= 0 && !nodes[bi].placed) {
-        nodes[bi].x = (int16_t)(kMapSize / 2);
-        nodes[bi].y = (int16_t)(kMapSize / 2);
-        nodes[bi].slot = -1;
     }
 
     bool taken[kMaxNodes] = {};
@@ -471,48 +523,46 @@ void PerimMap::layout() {
         if (!n.used) continue;
         if (n.slotLocked && n.slot >= 0 && n.slot < ns) {
             taken[n.slot] = true;
-            if (!n.placed) {
-                n.x = slotX[n.slot];
-                n.y = slotY[n.slot];
+            if (!n.placed) setLogical(n, slotX[n.slot], slotY[n.slot]);
+        } else if (n.slotLocked) {
+            n.slotLocked = false;
+            n.slot = -1;
+        }
+    }
+    if (autos > 0) {
+        int8_t rssi[kMaxNodes * kMaxNodes];
+        for (int i = 0; i < autos * autos; i++) rssi[i] = -100;
+        for (int i = 0; i < autos; i++) rssi[i * autos + i] = 0;
+        for (auto& l : links) {
+            if (!l.used) continue;
+            int ia = -1, ib = -1;
+            for (int k = 0; k < autos; k++) {
+                if (autoIds[k] == l.a) ia = k;
+                if (autoIds[k] == l.b) ib = k;
             }
+            if (ia < 0 || ib < 0) continue;
+            rssi[ia * autos + ib] = l.rssi;
+            rssi[ib * autos + ia] = l.rssi;
         }
-    }
-    if (autos <= 0) return;
+        uint16_t order[kMaxNodes];
+        ringOrderFromRssi(autoIds, rssi, autos, order);
 
-    int8_t rssi[kMaxNodes * kMaxNodes];
-    for (int i = 0; i < autos * autos; i++) rssi[i] = -100;
-    for (int i = 0; i < autos; i++) rssi[i * autos + i] = 0;
-    for (auto& l : links) {
-        if (!l.used) continue;
-        int ia = -1, ib = -1;
+        int nextSlot = 0;
         for (int k = 0; k < autos; k++) {
-            if (autoIds[k] == l.a) ia = k;
-            if (autoIds[k] == l.b) ib = k;
+            while (nextSlot < ns && taken[nextSlot]) nextSlot++;
+            if (nextSlot >= ns) break;
+            int idx = -1;
+            for (int i = 0; i < autos; i++)
+                if (autoIds[i] == order[k]) { idx = autoIdx[i]; break; }
+            if (idx < 0) continue;
+            MapNode& m = nodes[idx];
+            m.slot = (int8_t)nextSlot;
+            if (!m.placed) setLogical(m, slotX[nextSlot], slotY[nextSlot]);
+            taken[nextSlot] = true;
+            nextSlot++;
         }
-        if (ia < 0 || ib < 0) continue;
-        rssi[ia * autos + ib] = l.rssi;
-        rssi[ib * autos + ia] = l.rssi;
     }
-    uint16_t order[kMaxNodes];
-    ringOrderFromRssi(autoIds, rssi, autos, order);
-
-    int nextSlot = 0;
-    for (int k = 0; k < autos; k++) {
-        while (nextSlot < ns && taken[nextSlot]) nextSlot++;
-        if (nextSlot >= ns) break;
-        int idx = -1;
-        for (int i = 0; i < autos; i++)
-            if (autoIds[i] == order[k]) { idx = autoIdx[i]; break; }
-        if (idx < 0) continue;
-        MapNode& m = nodes[idx];
-        m.slot = (int8_t)nextSlot;
-        if (!m.placed) {
-            m.x = slotX[nextSlot];
-            m.y = slotY[nextSlot];
-        }
-        taken[nextSlot] = true;
-        nextSlot++;
-    }
+    applyMetricLayout();
 }
 
 
@@ -601,31 +651,434 @@ void PerimMap::update(uint32_t nowMs) {
         if (toward > 25) contact.trend = 1;
         else if (toward < -25) contact.trend = -1;
     }
+    tickMorph(nowMs);
+    tickGrid(nowMs);
+}
+
+void PerimMap::calibrate(float dMeters, float rssiAtD) {
+    if (dMeters < 0.1f) dMeters = 0.1f;
+    if (dMeters > 200.f) dMeters = 200.f;
+    range.d0M = dMeters;
+    range.rssi0 = rssiAtD;
+    range.calibrated = true;
+    layoutDirty = true;
+}
+
+bool PerimMap::setTapeLink(uint16_t a, uint16_t b, float meters) {
+    bool ok = setTape(tapes, &nTapes, kMaxTapes, a, b, meters);
+    if (ok) layoutDirty = true;
+    return ok;
+}
+
+void PerimMap::clearTapeLink(uint16_t a, uint16_t b) {
+    clearTape(tapes, &nTapes, a, b);
+    layoutDirty = true;
+}
+
+void PerimMap::setGrid(GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing) {
+    grid.kind = k;
+    if (nDiv) grid.nDiv = nDiv;
+    if (nWedge) grid.nWedge = nWedge;
+    if (nRing) grid.nRing = nRing;
+    nCells = 0;
+}
+
+void PerimMap::tickMorph(uint32_t nowMs) {
+    const uint32_t dur = 1000;
+    for (auto& n : nodes) {
+        if (!n.used) continue;
+        if (!n.hadPos) {
+            n.dx = n.x;
+            n.dy = n.y;
+            n.hadPos = true;
+            n.morphMs = 0;
+            continue;
+        }
+        if (n.morphMs == 1) n.morphMs = nowMs < 2 ? 2 : nowMs;
+        if (n.morphMs == 0) {
+            n.dx = n.x;
+            n.dy = n.y;
+            continue;
+        }
+        uint32_t dt = nowMs >= n.morphMs ? nowMs - n.morphMs : 0;
+        if (dt >= dur) {
+            n.dx = n.x;
+            n.dy = n.y;
+            n.morphMs = 0;
+        } else {
+            float u = dt / (float)dur;
+            n.dx = (int16_t)(n.mx0 + (n.x - n.mx0) * u + 0.5f);
+            n.dy = (int16_t)(n.my0 + (n.y - n.my0) * u + 0.5f);
+        }
+    }
+}
+
+static bool haveLinkOrTape(const PerimMap& m, uint16_t a, uint16_t b, int8_t* rssiOut) {
+    if (findTape(m.tapes, m.nTapes, a, b) >= 0) {
+        if (rssiOut) *rssiOut = -100;
+        return true;
+    }
+    if (a > b) { uint16_t t = a; a = b; b = t; }
+    for (int i = 0; i < kMaxLinks; i++) {
+        const MapLink& l = m.links[i];
+        if (l.used && l.a == a && l.b == b) {
+            if (rssiOut) *rssiOut = l.rssi;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PerimMap::applyMetricLayout() {
+    metricReady = false;
+    metricCalibrated = range.calibrated;
+    areaM2 = 0;
+    perimM = 0;
+    nSides = 0;
+    for (int i = 0; i < kMaxNodes; i++) {
+        sideM[i] = 0;
+        sideUnc[i] = 0;
+        sideTape[i] = false;
+        sideA[i] = 0;
+        sideB[i] = 0;
+    }
+
+    int usedIdx[kMaxNodes], nUsed = 0;
+    for (int i = 0; i < kMaxNodes; i++)
+        if (nodes[i].used) usedIdx[nUsed++] = i;
+    if (nUsed < 2) return;
+
+    int mid[kMdsMax], nm = 0;
+    for (int k = 0; k < nUsed && nm < kMdsMax; k++) mid[nm++] = usedIdx[k];
+
+    float dist[kMdsMax * kMdsMax];
+    for (int i = 0; i < nm * nm; i++) dist[i] = 0;
+    int nDist = 0;
+    bool anyTape = false;
+    for (int i = 0; i < nm; i++)
+        for (int j = i + 1; j < nm; j++) {
+            int8_t rssi = -100;
+            if (!haveLinkOrTape(*this, nodes[mid[i]].id, nodes[mid[j]].id, &rssi)) continue;
+            LinkRange lr = linkRange(nodes[mid[i]].id, nodes[mid[j]].id, (float)rssi, range, tapes, nTapes);
+            if (!lr.valid || lr.meters <= 0) continue;
+            dist[i * nm + j] = dist[j * nm + i] = lr.meters;
+            nDist++;
+            if (lr.tape) anyTape = true;
+        }
+    if (anyTape) metricCalibrated = true;
+
+    float metX[kMaxNodes] = {}, metY[kMaxNodes] = {};
+    bool hasMet[kMaxNodes] = {};
+    bool usedMds = false;
+    if (nm >= 2 && nDist >= nm - 1) {
+        float mx[kMdsMax], my[kMdsMax];
+        if (mdsLayout(dist, nm, mx, my)) {
+            int origin = 0, dir = nm > 1 ? 1 : 0;
+            int foundNum1 = -1, foundBase = -1, foundLow = 0;
+            uint16_t bestId = 0xffff;
+            for (int i = 0; i < nm; i++) {
+                const MapNode& n = nodes[mid[i]];
+                if (n.nodeNum == 1) foundNum1 = i;
+                if (n.id == baseId) foundBase = i;
+                if (n.id < bestId) { bestId = n.id; foundLow = i; }
+            }
+            origin = foundNum1 >= 0 ? foundNum1 : (foundBase >= 0 ? foundBase : foundLow);
+            for (int i = 0; i < nm; i++)
+                if (i != origin) { dir = i; break; }
+            for (int i = 0; i < nm; i++)
+                if (i != origin && nodes[mid[i]].nodeNum == 2) { dir = i; break; }
+            alignLayout(mx, my, nm, origin, dir, layoutBearingDeg);
+            for (int i = 0; i < nm; i++) {
+                metX[mid[i]] = mx[i];
+                metY[mid[i]] = my[i];
+                hasMet[mid[i]] = true;
+            }
+            usedMds = true;
+            metricReady = true;
+        }
+    }
+
+    // Boundary ring in slot order (Auto includes the base; explicit shapes do not).
+    int ring[kMaxNodes], nr = 0;
+    for (int s = 0; s < nSlots && nr < kMaxNodes; s++) {
+        uint16_t id = occupant(s);
+        if (!id) continue;
+        int i = findNode(id);
+        if (i < 0) continue;
+        if (shape != SHAPE_AUTO && id == baseId) continue;
+        ring[nr++] = i;
+    }
+
+    nSides = (nr <= 1) ? 0 : (nr == 2 ? 1 : nr);
+    float sumSide = 0;
+    int nSideGot = 0;
+    for (int k = 0; k < nSides; k++) {
+        int ia = ring[k];
+        int ib = ring[nr == 2 ? 1 : (k + 1) % nr];
+        sideA[k] = nodes[ia].id;
+        sideB[k] = nodes[ib].id;
+        int8_t rssi = -100;
+        bool got = haveLinkOrTape(*this, nodes[ia].id, nodes[ib].id, &rssi);
+        if (got) {
+            LinkRange lr = linkRange(nodes[ia].id, nodes[ib].id, (float)rssi, range, tapes, nTapes);
+            if (lr.valid) {
+                sideM[k] = lr.meters;
+                sideUnc[k] = lr.uncert;
+                sideTape[k] = lr.tape;
+                if (lr.tape) metricCalibrated = true;
+                sumSide += lr.meters;
+                nSideGot++;
+                continue;
+            }
+        }
+        if (hasMet[ia] && hasMet[ib]) {
+            float dx = metX[ia] - metX[ib], dy = metY[ia] - metY[ib];
+            sideM[k] = sqrtf(dx * dx + dy * dy);
+            sideUnc[k] = rangeAbsUncert(sideM[k], range);
+            sumSide += sideM[k];
+            nSideGot++;
+        }
+    }
+
+    if (nr >= 3 && usedMds) {
+        float rx[kMaxNodes], ry[kMaxNodes];
+        int ok = 0;
+        for (int k = 0; k < nr; k++) {
+            if (!hasMet[ring[k]]) { ok = 0; break; }
+            rx[ok] = metX[ring[k]];
+            ry[ok] = metY[ring[k]];
+            ok++;
+        }
+        if (ok == nr) {
+            areaM2 = shoelaceArea(rx, ry, nr);
+            perimM = polygonPerimeter(rx, ry, nr);
+        }
+    }
+    if (perimM <= 0 && nSideGot > 0) {
+        perimM = 0;
+        for (int k = 0; k < nSides; k++) perimM += sideM[k];
+        if (nr >= 3 && nSideGot == nSides && !usedMds) {
+            // regular-polygon estimate from the mean side (uncalibrated unless CAL/tape)
+            float mean = sumSide / nSideGot;
+            float apothem = (mean / (2.f * tanf(kPi / (float)nr)));
+            areaM2 = 0.5f * perimM * apothem;
+        }
+    }
+    if (nr == 2 && nSideGot >= 1) {
+        areaM2 = 0;
+        perimM = sideM[0];
+    }
+    if (nSideGot > 0 || usedMds) metricReady = true;
+
+    // Metre coordinates relative to the layout origin (node 1 / base / lowest id).
+    int origI = -1;
+    uint16_t bestId = 0xffff;
+    int foundNum1 = -1, foundBase = -1;
+    for (int k = 0; k < nUsed; k++) {
+        int i = usedIdx[k];
+        if (nodes[i].nodeNum == 1) foundNum1 = i;
+        if (nodes[i].id == baseId) foundBase = i;
+        if (nodes[i].id < bestId) { bestId = nodes[i].id; origI = i; }
+    }
+    if (foundNum1 >= 0) origI = foundNum1;
+    else if (foundBase >= 0) origI = foundBase;
+    if (usedMds) {
+        for (int k = 0; k < nUsed; k++) {
+            int i = usedIdx[k];
+            if (!hasMet[i]) { nodes[i].hasMetric = false; continue; }
+            float ox = origI >= 0 && hasMet[origI] ? metX[origI] : 0;
+            float oy = origI >= 0 && hasMet[origI] ? metY[origI] : 0;
+            nodes[i].xm = metX[i] - ox;
+            nodes[i].ym = metY[i] - oy;
+            nodes[i].hasMetric = true;
+        }
+    } else if (nSideGot > 0 && origI >= 0) {
+        float sumPx = 0;
+        int nPx = 0;
+        for (int k = 0; k < nSides; k++) {
+            int ia = findNode(sideA[k]), ib = findNode(sideB[k]);
+            if (ia < 0 || ib < 0 || sideM[k] <= 0) continue;
+            float px = (float)(nodes[ia].x - nodes[ib].x);
+            float py = (float)(nodes[ia].y - nodes[ib].y);
+            float plen = sqrtf(px * px + py * py);
+            if (plen < 1.f) continue;
+            sumPx += sideM[k] / plen;
+            nPx++;
+        }
+        float sc = nPx > 0 ? (sumPx / nPx) : 0;
+        if (sc > 0) {
+            float ox = (float)nodes[origI].x, oy = (float)nodes[origI].y;
+            for (int k = 0; k < nUsed; k++) {
+                int i = usedIdx[k];
+                nodes[i].xm = ((float)nodes[i].x - ox) * sc;
+                nodes[i].ym = ((float)nodes[i].y - oy) * sc;
+                nodes[i].hasMetric = true;
+            }
+        } else {
+            for (int k = 0; k < nUsed; k++) nodes[usedIdx[k]].hasMetric = false;
+        }
+    } else {
+        for (int k = 0; k < nUsed; k++) nodes[usedIdx[k]].hasMetric = false;
+    }
+
+    // Auto: fit MDS metres into the map for unlocked, unplaced nodes. Manual
+    // slots and freeform positions stay put. Explicit shapes keep the base-at-
+    // centre slot layout so existing arrangements remain stable.
+    if (shape == SHAPE_AUTO && usedMds) {
+        float cx = 0, cy = 0;
+        int c = 0;
+        for (int k = 0; k < nUsed; k++) {
+            int i = usedIdx[k];
+            if (!hasMet[i]) continue;
+            cx += metX[i];
+            cy += metY[i];
+            c++;
+        }
+        if (c > 0) { cx /= c; cy /= c; }
+        float rmax = 0.01f;
+        for (int k = 0; k < nUsed; k++) {
+            int i = usedIdx[k];
+            if (!hasMet[i]) continue;
+            float dx = metX[i] - cx, dy = metY[i] - cy;
+            float r = sqrtf(dx * dx + dy * dy);
+            if (r > rmax) rmax = r;
+        }
+        float sc = (kMapSize * 0.40f) / rmax;
+        for (int k = 0; k < nUsed; k++) {
+            int i = usedIdx[k];
+            if (!hasMet[i] || nodes[i].placed || nodes[i].slotLocked) continue;
+            int xx = (int)(kMapSize / 2.f + (metX[i] - cx) * sc + 0.5f);
+            int yy = (int)(kMapSize / 2.f + (metY[i] - cy) * sc + 0.5f);
+            if (xx < 0) xx = 0;
+            if (yy < 0) yy = 0;
+            if (xx > kMapSize) xx = kMapSize;
+            if (yy > kMapSize) yy = kMapSize;
+            setLogical(nodes[i], (int16_t)xx, (int16_t)yy);
+        }
+    }
+    // When MDS is unavailable, Auto keeps the regular-polygon slot positions
+    // (already assigned). Mean estimated sides still feed area / perimeter above.
+}
+
+void PerimMap::tickGrid(uint32_t nowMs) {
+    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+    float cx = 0, cy = 0;
+    int n = 0;
+    for (auto& nd : nodes) {
+        if (!nd.used) continue;
+        float x = (float)nd.x, y = (float)nd.y;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        cx += x;
+        cy += y;
+        n++;
+    }
+    if (n < 2) {
+        nCells = 0;
+        lastGridMs_ = nowMs;
+        return;
+    }
+    cx /= n;
+    cy /= n;
+    if (maxX - minX < 8) { minX = cx - 4; maxX = cx + 4; }
+    if (maxY - minY < 8) { minY = cy - 4; maxY = cy + 4; }
+    float padX = 0.05f * (maxX - minX) + 2.f;
+    float padY = 0.05f * (maxY - minY) + 2.f;
+    grid.minX = minX - padX;
+    grid.maxX = maxX + padX;
+    grid.minY = minY - padY;
+    grid.maxY = maxY + padY;
+    grid.cx = cx;
+    grid.cy = cy;
+
+    // Preserve previous scores across a rebuild of the same cell count/kind so
+    // decay and state transitions stay continuous.
+    GridCell prev[kMaxGridCells];
+    int nPrev = nCells;
+    for (int i = 0; i < nPrev && i < kMaxGridCells; i++) prev[i] = cells[i];
+    gridInitCells(grid, cells, kMaxGridCells);
+    nCells = gridCellCount(grid);
+    if (nPrev == nCells) {
+        for (int i = 0; i < nCells; i++) {
+            cells[i].scoreMove = prev[i].scoreMove;
+            cells[i].scoreOcc = prev[i].scoreOcc;
+            cells[i].state = prev[i].state;
+        }
+    }
+
+    for (auto& l : links) {
+        if (!l.used) continue;
+        int ia = findNode(l.a), ib = findNode(l.b);
+        if (ia < 0 || ib < 0) continue;
+        float s = l.score(nowMs);
+        float motionW = 0, occW = 0;
+        if (s > 1.0f) motionW = (s > 7.f ? 6.f : s - 1.0f);
+        else if (s >= 0.35f) occW = s;  // mid-band presence / breathing stand-in
+        if (motionW <= 0 && occW <= 0) continue;
+        int crossed[kMaxGridCells];
+        int nc = gridCellsOnSegment(grid, (float)nodes[ia].x, (float)nodes[ia].y,
+                                    (float)nodes[ib].x, (float)nodes[ib].y,
+                                    crossed, kMaxGridCells);
+        if (nc > 0) gridAddLink(cells, nCells, crossed, nc, motionW, occW);
+    }
+
+    uint32_t dt = (lastGridMs_ == 0 || nowMs < lastGridMs_) ? 0 : (nowMs - lastGridMs_);
+    lastGridMs_ = nowMs;
+    if (dt > 0) gridTick(cells, nCells, dt);
 }
 
 // ---------------- layout shapes ----------------
 const char* shapeName(LayoutShape s) {
-    static const char* k[] = {"triangle", "square", "circle", "octagon"};
+    static const char* k[] = {"triangle", "square", "circle", "octagon", "auto",
+                              "line", "pentagon", "hexagon", "heptagon"};
     return s < SHAPE_COUNT ? k[s] : "circle";
 }
 LayoutShape shapeFromName(const char* s) {
     if (!s || !*s) return SHAPE_CIRCLE;
+    if (!strcmp(s, "auto")) return SHAPE_AUTO;
     if (!strcmp(s, "triangle") || !strcmp(s, "tri")) return SHAPE_TRIANGLE;
     if (!strcmp(s, "square") || !strcmp(s, "sq")) return SHAPE_SQUARE;
     if (!strcmp(s, "octagon") || !strcmp(s, "oct")) return SHAPE_OCTAGON;
     if (!strcmp(s, "circle") || !strcmp(s, "ring")) return SHAPE_CIRCLE;
+    if (!strcmp(s, "line")) return SHAPE_LINE;
+    if (!strcmp(s, "pentagon") || !strcmp(s, "pent")) return SHAPE_PENTAGON;
+    if (!strcmp(s, "hexagon") || !strcmp(s, "hex")) return SHAPE_HEXAGON;
+    if (!strcmp(s, "heptagon") || !strcmp(s, "hept")) return SHAPE_HEPTAGON;
     return SHAPE_CIRCLE;
+}
+LayoutShape autoShapeForCount(int nLive) {
+    if (nLive <= 2) return SHAPE_LINE;
+    if (nLive == 3) return SHAPE_TRIANGLE;
+    if (nLive == 4) return SHAPE_SQUARE;
+    if (nLive == 5) return SHAPE_PENTAGON;
+    if (nLive == 6) return SHAPE_HEXAGON;
+    if (nLive == 7) return SHAPE_HEPTAGON;
+    if (nLive == 8) return SHAPE_OCTAGON;
+    return SHAPE_CIRCLE;
+}
+LayoutShape resolvedShape(LayoutShape s, int nLive) {
+    return s == SHAPE_AUTO ? autoShapeForCount(nLive) : s;
 }
 static int clampCircleN(int n) { return n < 3 ? 3 : n > kMaxNodes - 1 ? kMaxNodes - 1 : n; }
 int shapeSlotCount(LayoutShape s, int circleN) {
     switch (s) {
+        case SHAPE_LINE: return 2;
         case SHAPE_TRIANGLE: return 3;
         case SHAPE_SQUARE: return 4;
+        case SHAPE_PENTAGON: return 5;
+        case SHAPE_HEXAGON: return 6;
+        case SHAPE_HEPTAGON: return 7;
         case SHAPE_OCTAGON: return 8;
+        case SHAPE_AUTO: return circleN < 2 ? 2 : (circleN > kMaxNodes ? kMaxNodes : circleN);
         default: return clampCircleN(circleN);
     }
 }
-int shapeNeedCount(LayoutShape s, int circleN) { return shapeSlotCount(s, circleN); }
+int shapeNeedCount(LayoutShape s, int circleN) {
+    if (s == SHAPE_AUTO) return 2;
+    return shapeSlotCount(s, circleN);
+}
 
 void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y) {
     const float c = kMapSize / 2.0f, r = kMapSize * 0.40f;
@@ -634,19 +1087,25 @@ void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y) {
     if (n < 1) n = 1;
     if (slot < 0) slot = 0;
     slot %= n;
-    float ang;
-    if (s == SHAPE_SQUARE) {
-        // axis-aligned square, vertices on the same ring, top-left first, clockwise (y down)
-        ang = -0.75f * pi + 0.5f * pi * slot;  // -135, -45, 45, 135 deg
-    } else if (s == SHAPE_OCTAGON) {
-        // flat-top octagon, first vertex at -90+22.5 deg
-        ang = -0.5f * pi + 0.125f * pi + (2 * pi * slot / 8.0f);
+    int xx, yy;
+    if (s == SHAPE_LINE || n == 2) {
+        xx = (int)(c + (slot == 0 ? -r : r) + 0.5f);
+        yy = (int)(c + 0.5f);
     } else {
-        // triangle and circle: first slot at the top, even spacing
-        ang = -0.5f * pi + 2 * pi * slot / (float)n;
+        float ang;
+        if (s == SHAPE_SQUARE) {
+            // axis-aligned square, vertices on the same ring, top-left first, clockwise (y down)
+            ang = -0.75f * pi + 0.5f * pi * slot;  // -135, -45, 45, 135 deg
+        } else if (s == SHAPE_OCTAGON) {
+            // flat-top octagon, first vertex at -90+22.5 deg
+            ang = -0.5f * pi + 0.125f * pi + (2 * pi * slot / 8.0f);
+        } else {
+            // regular n-gon: first slot at the top, even spacing
+            ang = -0.5f * pi + 2 * pi * slot / (float)n;
+        }
+        xx = (int)(c + r * cosf(ang) + 0.5f);
+        yy = (int)(c + r * sinf(ang) + 0.5f);
     }
-    int xx = (int)(c + r * cosf(ang) + 0.5f);
-    int yy = (int)(c + r * sinf(ang) + 0.5f);
     if (xx < 0) xx = 0;
     if (yy < 0) yy = 0;
     if (xx > kMapSize) xx = kMapSize;
@@ -656,6 +1115,7 @@ void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y) {
 }
 
 int shapeExpectedPairs(LayoutShape s, int circleN, uint8_t* a, uint8_t* b, int max) {
+    // Complete graph: every slot pair is a tripwire (edges + interior chords / centre-lines).
     int n = shapeSlotCount(s, circleN);
     int o = 0;
     auto add = [&](int i, int j) {
@@ -666,20 +1126,8 @@ int shapeExpectedPairs(LayoutShape s, int circleN, uint8_t* a, uint8_t* b, int m
         b[o] = (uint8_t)j;
         o++;
     };
-    for (int i = 0; i < n; i++) add(i, (i + 1) % n);  // edges
-    if (s == SHAPE_SQUARE && n == 4) {
-        add(0, 2);
-        add(1, 3);
-    } else if (s == SHAPE_OCTAGON && n == 8) {
-        for (int i = 0; i < 4; i++) add(i, i + 4);      // diameters
-        for (int i = 0; i < n; i++) add(i, (i + 2) % n);  // skip-1 chords
-    } else if (s == SHAPE_CIRCLE) {
-        if ((n & 1) == 0) {
-            for (int i = 0; i < n / 2; i++) add(i, i + n / 2);
-        }
-        if (n >= 5)
-            for (int i = 0; i < n; i++) add(i, (i + 2) % n);
-    }
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++) add(i, j);
     return o;
 }
 

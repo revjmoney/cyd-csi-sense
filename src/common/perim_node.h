@@ -66,5 +66,23 @@ void nodeSetDisplay(bool on);                 // local, persisted by DispSink
 void nodeSendDisplay(uint16_t target, bool on);  // 0 = all nodes; master broadcasts PC_DISP
 const ClusterElect& nodeElect();
 
+// Cached master layout (flooded PT_LAYOUT). Positions are centimetres relative
+// to node 1; layout bearing is not a sensing direction.
+struct LayoutCache {
+    bool valid = false;
+    uint16_t seq = 0, originId = 0;
+    float bearingDeg = 0;
+    RangeModel range;
+    Units units = UNIT_M;  // master's units (local display units may differ)
+    int n = 0;
+    struct Row { uint16_t id; int16_t xcm, ycm; uint8_t nodeNum; } nodes[kMaxNodes];
+};
+bool nodeCopyLayout(LayoutCache& out);
+void nodeSendLayout(const PLayoutHead& h, const PLayoutNode* nodes, int n);
+void nodeSetOrient(float deg);   // local antenna / screen offset, persisted
+float nodeOrient();
+void nodeSetUnits(Units u);      // local display units, persisted
+Units nodeUnits();
+
 }  // namespace perim
 }  // namespace csi

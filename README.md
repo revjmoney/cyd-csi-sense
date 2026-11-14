@@ -130,24 +130,42 @@ group key. Synthetic radio and CSI model: not measured data.*
   link lines: where two disturbed links cross, the weighted crossing point; otherwise the weighted centre of the
   disturbed links. A trail and arrow show the direction of travel; "-> BASE / AWAY" is that trail measured
   against the base's spot on the map.
-- **Layout shapes:** pick a **triangle**, **square**, **circle** or **octagon** on **SETUP > SHAPE**, on the
-  dashboard, or with the `shape` serial command (saved on the CYD). The shape sets the slot positions on the map
-  and the expected tripwire lines (edges, plus useful diagonals or chords). The master CYD stays in the middle
-  unless you give it a slot.
-- **Auto-arrange:** when enough nodes have booted for the shape (3 for a triangle, 4 for a square, 8 for an
-  octagon, at least N for a circle) the map places them automatically from the pairwise RSSI neighbour graph
-  (nearest-neighbour ring order, falling back to MAC / id order). Positions from auto-arrange are
-  **approximate**. If too few nodes are up, the HUD shows **waiting for nodes x/N** and still draws a partial
-  layout. **AUTO** (was RING) clears manual spots and re-runs auto-arrange.
+- **Layout shapes:** the default on a new install is **Auto**, which picks a polygon from the live node
+  count (including the base): 2 a line, 3 a triangle, 4 a square, 5 a pentagon, 6 a hexagon, 7 a heptagon,
+  8 an octagon, more than 8 a circle. The map morphs when nodes join or leave. You can still pick an
+  explicit shape on **SETUP > SHAPE**, on the dashboard, or with the `shape` serial command (saved on the
+  CYD). Explicit triangle / square / circle / octagon still park the base in the middle unless you give it
+  a slot, so older layouts stay put. Auto places every live unit, including the base, as a vertex.
+- **Tripwires:** every pair of units that hear each other is a tripwire — the outer edges and the interior
+  chords / centre-lines. The HUD and dashboard draw all of those links.
+- **Auto-arrange:** unlocked nodes are placed in nearest-neighbour ring order from the pairwise RSSI graph
+  (falling back to MAC / id order), then, when enough distances exist, a least-squares / MDS fit. Positions
+  are **approximate**. Manual slots and freeform taps override Auto and are saved in NVS. **AUTO** (was RING)
+  clears manual spots and re-runs auto-arrange. Auto waits only until two live units are up.
 - **Manual placement:** assign a node, by its node number, wire id or MAC, to a shape slot — **SETUP > SLOTS**,
   the dashboard slot list, or `slot <idhex> N` / `slotmac aa:bb:cc:dd:ee:ff N`. Or use **HUD > PLACE** and tap
   the map for a freeform x,y. Manual assignments override auto-arrange and are saved in NVS. No GPS.
+- **Ranging and dimensions:** RSSI is turned into a distance with a log-distance model (`d = d0 · 10^((rssi0-rssi)/(10 n))`,
+  default n = 2.5, a generic indoor guess, not a measurement of this project). Run **CAL** at a known tape
+  distance (`cal <m> <rssi>` or the dashboard) or enter a per-link tape override (`tape <a> <b> <m>`).
+  Figures are labelled **est. ±** (or **uncal. est. ±** before CAL). The master map shows side lengths,
+  perimeter and shoelace area, with an **m / ft** toggle. Layout bearing is **relative to node 1**, not a
+  sensing direction. A per-node orientation offset (`orient <deg>`) is subtracted only on that node's
+  bearing page.
+- **Grid mode:** the enclosed area can be split into a square grid (adjustable cell count) or pie / wedge
+  sectors from the centroid (adjustable wedges, optional rings). Each cell is scored from the tripped
+  links that cross it, weighted by the link's motion level and the inverse of how many cells the link
+  crosses; intersections boost. Cells show **idle**, **MOVEMENT** (bright / blinking) or **OCCUPIED**
+  (steady presence with low motion, using the existing mid-band score as a stand-in for the
+  presence / breathing metric). Scores decay over a few seconds. The grid is **approximate**; resolution
+  depends on link density. Toggle **links / grid / both** on the HUD, dashboard, or `view` serial command.
 - **Node numbers and master:** each unit gives itself a stable number (node 1, 2, 3, …) the first time it
   joins, saved in NVS. The first node to boot becomes the **master** (lowest join time; ties broken by MAC).
   If the master disappears the remaining units elect a new one the same way; when the original comes back it
   reclaims the role. The master is the map sink and, if it is a CYD, runs the HUD and `cyd-csi.local`. A
-  follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a 1-bit always-moving node screen
-  (number, links, neighbours, signal bars, uptime, a walking-bug mascot). When a tripwire trips, a stick
+  follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a 1-bit always-moving node screen that cycles its number, neighbour distances
+  (est. ±) and layout bearings (relative to node 1, not sensing) with the same transitions.
+  Bare nodes print those figures on serial `status`. When a tripwire trips, a stick
   figure walks in, its shin catches a taut string between two posts, the string bows and vibrates with the
   leg, and the figure stumbles. Then each alert word blinks in and out with a varied transition (CRT, blinds,
   pixel, glitch, wipe, iris — never a hard cut), including **TRIPPED / INTRUDER / ALERT!!!** (English),
@@ -180,8 +198,10 @@ group key. Synthetic radio and CSI model: not measured data.*
   measured with this project yet. PCB-antenna boards are expected to do less, especially through walls and bodies.
   See checklist step 30 for range testing. The CYD's PCB antenna is the weakest link: nodes it can't hear relay
   through the others.
-- The contact marker is a **guess from link geometry**, not a position. There is **no distance and no bearing**
-  beyond which mapped links are disturbed, and the map is only as good as your placement.
+- The contact marker is still a **guess from link geometry** (crossings / midpoints of disturbed links), not
+  a tracked position. RSSI ranging and the grid are **estimates**, labelled as such; they are not a tape
+  unless you entered a tape override, and layout bearing is not a sensing direction. The map is only as good
+  as your placement, calibration and how many links actually hear each other.
 - Wind in bushes, animals and cars on a road all move the signal. The adaptive baseline absorbs slow changes; it
   can't tell a deer from a person.
 - Everything is on one channel. Busy 2.4 GHz neighbours raise the noise floor and cost packets.
@@ -191,7 +211,7 @@ set to mode 3, or more CYDs with `cyd-node`) with the same `CFG_PERIM_GROUP` / `
 **SETUP > MODE PERIMETER > APPLY**. The first unit up becomes master and takes node 1; the others number in
 join order. Pick a shape, wait until the HUD no longer says waiting for nodes, leave the area quiet ~25 s so
 each link can calibrate, then walk it. Node serial `status` prints MASTER/follower, node number, id, hops,
-neighbours and every link score.
+neighbours, every link score, and estimated distance / bearing when a layout is available.
 
 ## Build and flash
 
@@ -207,20 +227,20 @@ neighbours and every link score.
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.3.1 (tripwire stick-figure alert, multilingual / joke word cycle, wipe / iris transitions):
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.4.0 (Auto shape, RSSI ranging / MDS dimensions, grid mode):
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 26.2 % (85,912 B) | 56.4 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| cyd-node | 25.3 % (82,880 B) | 55.8 % of a 1.9 MB app partition (`min_spiffs`) |
-| helper | 14.4 % (47,124 B) | 60.7 % |
-| node | 14.3 % (46,780 B) | 60.4 % |
+| cyd | 33.0 % (108,048 B) | 58.9 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| cyd-node | 32.0 % (105,016 B) | 58.3 % of a 1.9 MB app partition (`min_spiffs`) |
+| helper | 14.5 % (47,364 B) | 61.1 % |
+| node | 14.3 % (47,020 B) | 60.8 % |
 
 The CYD allocates its big buffers on the heap only when needed: the HUD sprite (20 KB) while HUD is open, the
 waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER. The 1-bit node / retro path
 uses a 160×120 work buffer, blit 2× onto the 320×240 panel.
 
-PC unit tests for the DSP, perimeter code and 1-bit tripwire sequence (no board needed): `test/host/run.sh`.
+PC unit tests for the DSP, perimeter code, ranging / MDS / grid geometry and the 1-bit tripwire sequence (no board needed): `test/host/run.sh`.
 It also builds the simulators (`sim_log`, `sim_perimeter`) and the tripwire frame renderer.
 
 ## Placement tips (they matter more than the code)
@@ -262,10 +282,13 @@ capped at **25 fps** and runs at the lowest task priority, below the CSI pipelin
 | ![triangle](docs/media/cyd-hud-triangle-render.png) | ![square](docs/media/cyd-hud-square-render.png) | ![circle](docs/media/cyd-hud-circle-render.png) |
 | ![octagon](docs/media/cyd-hud-octagon-render.png) | ![retro](docs/media/cyd-hud-retro-render.png) | ![setup perim](docs/media/cyd-setup-perim-render.png) |
 | ![node idle](docs/media/cyd-node-idle-render.png) | ![node alert](docs/media/cyd-node-alert-render.png) | ![stickman](docs/media/tripwire-stickman-render.png) |
+| ![dims](docs/media/cyd-hud-dims-render.png) | ![range](docs/media/cyd-node-range-render.png) | ![morph](docs/media/cyd-auto-morph-render.gif) |
+| ![grid sq](docs/media/cyd-hud-grid-square-render.png) | ![grid pie](docs/media/cyd-hud-grid-pie-render.png) | |
 
 *All layout RENDERS with DEMO values (the original perimeter HUD shows the SIMULATED ring), not photos.
-Animations are shown as one frame; the node screens and the tripwire stickman also have GIFs, an upscaled
-MP4 and frame strips in `docs/media/`. Auto-arrange positions are approximate.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
+Animations are shown as one frame; the node screens, the Auto-shape morph and the tripwire stickman also have GIFs
+(and the stickman an upscaled MP4 and frame strips) in `docs/media/`. Auto-arrange positions, RSSI ranges and grid
+cells are approximate; figures in these images are DEMO values, labelled est. ± where they show a range.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
 
 ## Using it
 
@@ -273,9 +296,10 @@ MP4 and frame strips in `docs/media/`. Auto-arrange positions are approximate.* 
 - **HUD:** the tactical view, in every mode. Units are dots (the CYD is the amber square, the router a triangle),
   links are lines: grey when quiet, amber, orange, then red as their score climbs, with dots marching along a
   disturbed link. A red corner-bracket target pings at the **contact estimate**, with a fading trail and an arrow
-  for direction of travel; the side panel shows CONTACT / CLEAR, the trend and the strength. In PERIMETER, PLACE
-  / AUTO arrange the map (triangle, square, circle or octagon; auto positions are approximate) and each node
-  shows its number and battery. The marker is link geometry, not range or bearing.
+  for direction of travel; the side panel shows CONTACT / CLEAR, the trend and the strength. In PERIMETER, PLACE / AUTO arrange the map (Auto by live count, or an explicit polygon; auto positions are
+  approximate). The side panel shows estimated area and perimeter, with m/ft and links/grid/both toggles.
+  Each node shows its number and battery. The contact marker is still link geometry; RSSI ranges are est. ±
+  and layout bearing is relative to node 1, not sensing. The grid is approximate and depends on link density.
 
   ![HUD perimeter render](docs/media/cyd-hud-perimeter-render.png)
   *HUD in PERIMETER: RENDER of the SIMULATED ring, not a photo.* Router mode:

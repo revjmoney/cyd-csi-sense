@@ -11,7 +11,10 @@
 //     hop-by-hop with a TTL and (origin, seq) de-duplication, so nodes beyond the base's
 //     range still reach it
 //   * the base keeps a link map and estimates a contact from the disturbed link lines
-//     (weighted crossing points / midpoints). That is link geometry, not range or bearing.
+//     (weighted crossing points / midpoints). Contact is still link geometry.
+//   * RSSI log-distance estimates (CAL / tape overrides) feed MDS positions, area and
+//     perimeter. Figures are estimates ("est. ±"); layout bearing is relative to
+//     node 1, not a sensing direction. Grid cells are approximate.
 // Group key: messages carry a 32-bit group id and a 64-bit SipHash-2-4 tag keyed from the
 // group passphrase, so other people's units (or a different group) are ignored. It is
 // authentication against casual joining, not encryption, and it does not stop replays.
@@ -20,13 +23,14 @@
 #include <stdint.h>
 
 #include "csi_dsp.h"
+#include "perim_geom.h"
 
 namespace csi {
 namespace perim {
 
 constexpr int kMaxNbr = 12;      // neighbours tracked per unit (CSI links)
 constexpr int kMaxNodes = 24;    // nodes on the base map
-constexpr int kMaxLinks = 64;    // undirected links on the base map
+constexpr int kMaxLinks = 128;   // undirected links on the base map (all hearing pairs)
 constexpr int kMaxEntries = 12;  // links per summary (= kMaxNbr)
 constexpr uint8_t kTtl = 8;      // max hops a summary travels
 constexpr uint16_t kMagicP = 0x4D50;  // "PM"
@@ -34,7 +38,7 @@ constexpr uint8_t kPVer = 2;
 constexpr int kMapSize = 1000;   // map units, square
 constexpr int kTrailMax = 24;
 
-enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3 };
+enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3, PT_LAYOUT = 4 };
 enum PFlags : uint8_t {
     PF_BASE = 1, PF_LOWPOWER = 2, PF_NODE_BUILD = 4,
     PF_HAS_DISPLAY = 8, PF_DISP_ON = 16
@@ -76,6 +80,28 @@ struct __attribute__((packed)) PCtrl {
     uint8_t disp, pad;    // 0 off, 1 on, 0xff n/a
     uint64_t tag;
 };
+// Master layout flood: packed centimetres, cal and bearing (layout only, rel. node 1).
+struct __attribute__((packed)) PLayoutHead {
+    PHeader h;
+    uint16_t seq;
+    uint8_t ttl, n;       // n node records
+    int16_t rssi0x10;     // range.rssi0 * 10
+    int16_t pathNx10;     // range.pathN * 10
+    int16_t d0cm;         // range.d0M * 100
+    int16_t bearingx10;   // layoutBearingDeg * 10
+    uint8_t cal, units;   // calibrated flag, Units
+    uint16_t originId;    // node 1 / layout origin
+};
+struct __attribute__((packed)) PLayoutNode {
+    uint16_t id;
+    int16_t xcm, ycm;     // metres * 100, origin at node 1, y down
+    uint8_t nodeNum;
+    uint8_t pad;
+};
+constexpr size_t layoutSize(int n) {
+    return sizeof(PLayoutHead) + (size_t)n * sizeof(PLayoutNode) + 8;
+}
+static_assert(layoutSize(kMaxNodes) <= 250, "ESP-NOW payload limit");
 struct __attribute__((packed)) PEntry {
     uint16_t peer;   // the neighbour whose beacons we measured (link peer -> origin)
     uint8_t score;   // x20, 255 = 12.75+
@@ -169,14 +195,22 @@ public:
 
 
 // ---- layout shapes (slot positions + expected tripwire pairs) ----
-enum LayoutShape : uint8_t { SHAPE_TRIANGLE = 0, SHAPE_SQUARE = 1, SHAPE_CIRCLE = 2, SHAPE_OCTAGON = 3, SHAPE_COUNT = 4 };
+enum LayoutShape : uint8_t {
+    SHAPE_TRIANGLE = 0, SHAPE_SQUARE = 1, SHAPE_CIRCLE = 2, SHAPE_OCTAGON = 3,
+    SHAPE_AUTO = 4, SHAPE_LINE = 5, SHAPE_PENTAGON = 6, SHAPE_HEXAGON = 7, SHAPE_HEPTAGON = 8,
+    SHAPE_COUNT = 9
+};
 const char* shapeName(LayoutShape s);
 LayoutShape shapeFromName(const char* s);  // unknown -> SHAPE_CIRCLE
-// triangle 3, square 4, octagon 8, circle = circleN (clamped 3..kMaxNodes-1)
+// Auto picks a shape from the live node count (incl. the base): 2 line, 3 triangle,
+// 4 square, 5 pentagon, 6 hexagon, 7 heptagon, 8 octagon, more than 8 a circle.
+LayoutShape autoShapeForCount(int nLive);
+LayoutShape resolvedShape(LayoutShape s, int nLive);
 int shapeSlotCount(LayoutShape s, int circleN);
-int shapeNeedCount(LayoutShape s, int circleN);  // nodes needed for a full shape (not counting the base)
+int shapeNeedCount(LayoutShape s, int circleN);  // nodes needed for a full explicit shape (not counting the base; Auto needs 2)
 void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y);
-// expected tripwire edges (and useful diagonals/chords) as slot-slot pairs; returns count
+// Every pair of slots (complete graph): perimeter edges plus interior chords / centre-lines.
+// Every such pair is a tripwire once the two nodes hear each other.
 int shapeExpectedPairs(LayoutShape s, int circleN, uint8_t* a, uint8_t* b, int max);
 
 // Nearest-neighbour ring order from a pairwise RSSI matrix (higher = closer).
@@ -242,8 +276,14 @@ struct MapNode {
     uint32_t lastMs = 0;
     uint16_t vbat = 0;
     uint8_t hops = 0xff, flags = 0;
-    int16_t x = 0, y = 0;  // map units 0..kMapSize
-    bool placed = false;   // manual freeform x,y (overrides slot)
+    int16_t x = 0, y = 0;    // logical map units 0..kMapSize
+    float xm = 0, ym = 0;    // metres, origin at node 1 (layout, not sensing)
+    bool hasMetric = false;
+    int16_t dx = 0, dy = 0;  // display (lerps toward x,y when the shape morphs)
+    int16_t mx0 = 0, my0 = 0;
+    uint32_t morphMs = 0;
+    bool hadPos = false;
+    bool placed = false;     // manual freeform x,y (overrides slot)
     int8_t slot = -1;      // shape slot, -1 none yet
     bool slotLocked = false;  // manual slot assignment; overrides auto-arrange
     uint8_t nodeNum = 0;   // stable 1..N cluster number
@@ -276,15 +316,25 @@ public:
     void assignSlot(uint16_t id, int slot);  // slot < 0 clears a manual slot
     void clearSlots();                       // drop manual slots + freeform; auto-arrange
     void setShape(LayoutShape s, int circleN = 0);
-    void layout();                 // shape slots; auto-arrange unlocked nodes (approx.)
-    void update(uint32_t nowMs);   // contact estimate + trail, call at ~2 Hz
+    void layout();                 // shape slots; Auto follows live count; unlocked nodes auto-arranged (approx.)
+    void update(uint32_t nowMs);   // contact, morph, grid, call at ~2 Hz
     int findNode(uint16_t id) const;
     int nodeCount() const;
     int linkCount() const;
     int slotCount() const;
-    int needCount() const;         // nodes needed for a full shape (excl. the base)
+    int needCount() const;         // nodes needed for a full explicit shape (excl. the base)
     int readyCount() const;        // non-base nodes currently on the map
-    bool waiting() const { return readyCount() < needCount(); }
+    int liveCount() const;         // every used node, including the base
+    bool waiting() const;
+    LayoutShape resolved() const { return resolvedShape_; }
+    void setUnits(Units u) { units = u; }
+    void setBearing(float deg) { layoutBearingDeg = deg; layoutDirty = true; }
+    void setRangeModel(const RangeModel& m) { range = m; layoutDirty = true; }
+    void calibrate(float dMeters, float rssiAtD);
+    bool setTapeLink(uint16_t a, uint16_t b, float meters);
+    void clearTapeLink(uint16_t a, uint16_t b);
+    void setGrid(GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing);
+    void setView(MapView v) { view = v; }
     // expected tripwire pairs as node ids (0 = empty slot, still has coordinates in slotX/Y)
     int expectedPairs(uint16_t* a, uint16_t* b, int max) const;
     uint16_t occupant(int slot) const;  // 0 if empty
@@ -292,7 +342,8 @@ public:
                    uint8_t nodeNum = 0, uint32_t joinSeq = 0);
 
     uint16_t baseId = 0;
-    LayoutShape shape = SHAPE_CIRCLE;
+    LayoutShape shape = SHAPE_AUTO;
+    LayoutShape resolvedShape_ = SHAPE_LINE;
     uint8_t circleN = 6;
     uint8_t nSlots = 0;
     int16_t slotX[kMaxNodes] = {}, slotY[kMaxNodes] = {};
@@ -303,10 +354,33 @@ public:
     int trailN = 0;       // oldest first
     bool layoutDirty = true;
 
+    // Ranging / dimensions (metres internally). RSSI figures are estimates.
+    RangeModel range;
+    TapeOv tapes[kMaxTapes];
+    int nTapes = 0;
+    Units units = UNIT_M;
+    float layoutBearingDeg = 0;  // layout only, relative to node 1; not a sensing direction
+    bool metricReady = false;
+    bool metricCalibrated = false;
+    float areaM2 = 0, perimM = 0;
+    int nSides = 0;
+    float sideM[kMaxNodes] = {}, sideUnc[kMaxNodes] = {};
+    bool sideTape[kMaxNodes] = {};
+    uint16_t sideA[kMaxNodes] = {}, sideB[kMaxNodes] = {};
+
+    MapView view = VIEW_BOTH;
+    GridCfg grid;
+    GridCell cells[kMaxGridCells];
+    int nCells = 0;
+
 private:
     int ensureNode(uint16_t id, uint32_t nowMs);
     int ensureLink(uint16_t a, uint16_t b);
+    void applyMetricLayout();
+    void tickMorph(uint32_t nowMs);
+    void tickGrid(uint32_t nowMs);
     uint32_t lastActiveMs_ = 0;
+    uint32_t lastGridMs_ = 0;
 };
 
 }  // namespace perim

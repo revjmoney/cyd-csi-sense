@@ -47,7 +47,22 @@ static void testFrames() {
     sealFrame(s, sizeof(s), g);
     CHECK(openFrame(s, sizeof(s), g) == PT_SUMMARY);
     CHECK(openFrame(s, sizeof(s) - 1, g) == 0);
-    printf("frames: beacon %d B, summary(12) %d B\n", (int)sizeof(PBeacon), (int)summarySize(kMaxEntries));
+
+    uint8_t ly[layoutSize(2)] = {};
+    PLayoutHead lh = {};
+    lh.h = {kMagicP, kPVer, PT_LAYOUT, g.id, 1};
+    lh.n = 2;
+    lh.originId = 1;
+    memcpy(ly, &lh, sizeof(lh));
+    PLayoutNode ln[2] = {{1, 0, 0, 1, 0}, {10, 300, 0, 2, 0}};
+    memcpy(ly + sizeof(lh), ln, sizeof(ln));
+    sealFrame(ly, sizeof(ly), g);
+    CHECK(openFrame(ly, sizeof(ly), g) == PT_LAYOUT);
+    CHECK(openFrame(ly, sizeof(ly) - 1, g) == 0);
+    ly[sizeof(lh)] ^= 1;
+    CHECK(openFrame(ly, sizeof(ly), g) == 0);  // bad tag
+    printf("frames: beacon %d B, summary(12) %d B, layout(2) %d B\n",
+           (int)sizeof(PBeacon), (int)summarySize(kMaxEntries), (int)layoutSize(2));
 }
 
 static void testDedupe() {
@@ -156,13 +171,34 @@ static void testShapes() {
     // slot 0 at the top (smaller y in screen coords)
     CHECK(y[0] < y[1] && y[0] < y[2]);
     CHECK(x[1] > x[2]);  // slot 1 is the right-hand vertex
-    uint8_t a[32], b[32];
+    uint8_t a[64], b[64];
     int n = shapeExpectedPairs(SHAPE_TRIANGLE, 3, a, b, 32);
     CHECK(n == 3);  // three edges
     n = shapeExpectedPairs(SHAPE_SQUARE, 4, a, b, 32);
     CHECK(n == 6);  // 4 edges + 2 diagonals
-    n = shapeExpectedPairs(SHAPE_OCTAGON, 8, a, b, 32);
-    CHECK(n == 20);  // 8 edges + 4 diameters + 8 skip-1
+    n = shapeExpectedPairs(SHAPE_OCTAGON, 8, a, b, 64);
+    CHECK(n == 28);  // K8: every pair is a tripwire (edges + interior chords)
+    n = shapeExpectedPairs(SHAPE_LINE, 2, a, b, 32);
+    CHECK(n == 1);
+    n = shapeExpectedPairs(SHAPE_PENTAGON, 5, a, b, 32);
+    CHECK(n == 10);
+    n = shapeExpectedPairs(SHAPE_HEXAGON, 6, a, b, 32);
+    CHECK(n == 15);
+    n = shapeExpectedPairs(SHAPE_HEPTAGON, 7, a, b, 32);
+    CHECK(n == 21);
+    n = shapeExpectedPairs(SHAPE_CIRCLE, 9, a, b, 64);
+    CHECK(n == 36);  // K9
+    CHECK(autoShapeForCount(2) == SHAPE_LINE);
+    CHECK(autoShapeForCount(3) == SHAPE_TRIANGLE);
+    CHECK(autoShapeForCount(4) == SHAPE_SQUARE);
+    CHECK(autoShapeForCount(5) == SHAPE_PENTAGON);
+    CHECK(autoShapeForCount(6) == SHAPE_HEXAGON);
+    CHECK(autoShapeForCount(7) == SHAPE_HEPTAGON);
+    CHECK(autoShapeForCount(8) == SHAPE_OCTAGON);
+    CHECK(autoShapeForCount(9) == SHAPE_CIRCLE);
+    CHECK(shapeFromName("auto") == SHAPE_AUTO);
+    CHECK(shapeNeedCount(SHAPE_AUTO, 99) == 2);
+    CHECK(resolvedShape(SHAPE_AUTO, 4) == SHAPE_SQUARE);
 }
 
 static void testRingOrder() {
@@ -245,6 +281,85 @@ static void testAutoArrange() {
     CHECK(p.nodes[p.findNode(10)].slot >= 0);
     // empty third slot still has coordinates
     CHECK(p.nSlots == 3);
+}
+
+static void testAutoShapeAndCompleteGraph() {
+    // Auto: live count includes the base; 2=line, 4=square vertices, 5=pentagon, 9=circle.
+    PerimMap m;
+    m.reset(1);
+    CHECK(m.shape == SHAPE_AUTO);
+    CHECK(m.liveCount() == 1);
+    CHECK(m.waiting());  // Auto waits until 2 live units
+    m.touchNode(10, 0, 1, 0, 1000);
+    m.layout();
+    CHECK(!m.waiting());
+    CHECK(m.liveCount() == 2);
+    CHECK(m.resolved() == SHAPE_LINE);
+    CHECK(m.nSlots == 2);
+    int i1 = m.findNode(1), i10 = m.findNode(10);
+    CHECK(i1 >= 0 && i10 >= 0);
+    CHECK(m.nodes[i1].slot >= 0 && m.nodes[i10].slot >= 0);
+    CHECK(m.nodes[i1].slot != m.nodes[i10].slot);
+    // base is a vertex, not stuck at the centre
+    const int c = kMapSize / 2;
+    CHECK(!(m.nodes[i1].x == c && m.nodes[i1].y == c));
+
+    m.touchNode(20, 0, 1, 0, 1100);
+    m.touchNode(30, 0, 1, 0, 1200);
+    m.layout();
+    CHECK(m.resolved() == SHAPE_SQUARE);
+    CHECK(m.nSlots == 4);
+    CHECK(m.liveCount() == 4);
+    // all four, including the base, sit on square vertices
+    int slots[4] = {-1,-1,-1,-1};
+    uint16_t ids[4] = {1, 10, 20, 30};
+    for (int k = 0; k < 4; k++) {
+        int i = m.findNode(ids[k]);
+        CHECK(i >= 0);
+        CHECK(m.nodes[i].slot >= 0 && m.nodes[i].slot < 4);
+        slots[m.nodes[i].slot] = ids[k];
+        CHECK(!(m.nodes[i].x == c && m.nodes[i].y == c));
+    }
+    for (int s = 0; s < 4; s++) CHECK(slots[s] > 0);
+    uint16_t pa[16], pb[16];
+    int np = m.expectedPairs(pa, pb, 16);
+    CHECK(np == 6);  // K4
+    int filled = 0;
+    for (int i = 0; i < np; i++) if (pa[i] && pb[i]) filled++;
+    CHECK(filled == 6);
+
+    // manual slot is kept when another node joins (square -> pentagon)
+    m.assignSlot(10, 0);
+    m.touchNode(40, 0, 1, 0, 1300);
+    m.layout();
+    CHECK(m.resolved() == SHAPE_PENTAGON);
+    CHECK(m.nSlots == 5);
+    CHECK(m.nodes[m.findNode(10)].slot == 0 && m.nodes[m.findNode(10)].slotLocked);
+    np = m.expectedPairs(pa, pb, 16);
+    CHECK(np == 10);  // K5
+
+    // 9 live nodes -> circle, complete graph K9
+    for (uint16_t id = 50; id <= 80; id += 10) m.touchNode(id, 0, 1, 0, 1400);
+    m.layout();
+    CHECK(m.liveCount() == 9);
+    CHECK(m.resolved() == SHAPE_CIRCLE);
+    CHECK(m.nSlots == 9);
+    uint16_t qa[64], qb[64];
+    np = m.expectedPairs(qa, qb, 64);
+    CHECK(np == 36);
+
+    // explicit square still parks the base at the centre (legacy)
+    PerimMap s;
+    s.reset(1);
+    s.setShape(SHAPE_SQUARE);
+    for (uint16_t id = 10; id <= 40; id += 10) s.touchNode(id, 0, 1, 0, 1000);
+    s.layout();
+    int bi = s.findNode(1);
+    CHECK(bi >= 0);
+    CHECK(s.nodes[bi].x == c && s.nodes[bi].y == c);
+    CHECK(s.nodes[bi].slot < 0);
+    CHECK(s.nSlots == 4);
+    CHECK(s.expectedPairs(pa, pb, 16) == 6);
 }
 
 static void macSet(uint8_t* m, uint8_t last) {
@@ -356,6 +471,7 @@ int main() {
     testShapes();
     testRingOrder();
     testAutoArrange();
+    testAutoShapeAndCompleteGraph();
     testElection();
     if (fails) { printf("\n%d perimeter test(s) FAILED\n", fails); return 1; }
     printf("\nall perimeter tests passed\n");

@@ -5,6 +5,7 @@
 
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <Preferences.h>
 #include <string.h>
 
 #include "csi_dsp.h"
@@ -35,6 +36,25 @@ static IdentSink s_onIdent;
 static volatile bool s_dispOn = true;
 static bool s_sinkStarted = false;
 static uint32_t s_lastJoinMs = 0, s_lastDispMs = 0;
+static LayoutCache s_layout;
+static uint16_t s_layoutSrc = 0;
+static float s_orientDeg = 0;
+static Units s_units = UNIT_M;
+
+static void loadLocal() {
+    Preferences pr;
+    if (!pr.begin("perimloc", true)) return;
+    s_orientDeg = pr.getFloat("orient", 0);
+    s_units = pr.getUChar("units", 0) ? UNIT_FT : UNIT_M;
+    pr.end();
+}
+static void saveLocal() {
+    Preferences pr;
+    pr.begin("perimloc", false);
+    pr.putFloat("orient", s_orientDeg);
+    pr.putUChar("units", (uint8_t)s_units);
+    pr.end();
+}
 
 static void sendCtrl(uint8_t cmd, uint16_t target, uint8_t nodeNum, uint32_t joinSeq, uint8_t disp) {
     PCtrl c = {};
@@ -48,7 +68,7 @@ static void sendCtrl(uint8_t cmd, uint16_t target, uint8_t nodeNum, uint32_t joi
     radioEspNowBroadcast(&c, sizeof(c));
 }
 
-struct Frame { uint16_t len; uint8_t buf[summarySize(kMaxEntries)]; };
+struct Frame { uint16_t len; uint8_t buf[250]; };
 
 uint16_t readVbatMv(int pin, float divider) {
     if (pin < 0) return 0;
@@ -115,6 +135,44 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
             bool on = c.disp != 0;
             s_dispOn = on;
             if (s_onDisp) s_onDisp(on);
+        }
+        return;
+    }
+    if (type == PT_LAYOUT) {
+        PLayoutHead lh;
+        memcpy(&lh, data, sizeof(lh));
+        if (lh.h.src == s_id) return;
+        bool seen = (s_layoutSrc == lh.h.src && s_layout.seq == lh.seq && s_layout.valid);
+        if (!seen) {
+            LayoutCache c;
+            c.valid = true;
+            c.seq = lh.seq;
+            c.originId = lh.originId;
+            c.bearingDeg = lh.bearingx10 / 10.f;
+            c.range.rssi0 = lh.rssi0x10 / 10.f;
+            c.range.pathN = lh.pathNx10 / 10.f;
+            c.range.d0M = lh.d0cm / 100.f;
+            c.range.calibrated = lh.cal != 0;
+            c.units = lh.units ? UNIT_FT : UNIT_M;
+            c.n = lh.n < kMaxNodes ? lh.n : kMaxNodes;
+            const PLayoutNode* rows = (const PLayoutNode*)(data + sizeof(lh));
+            for (int i = 0; i < c.n; i++)
+                c.nodes[i] = {rows[i].id, rows[i].xcm, rows[i].ycm, rows[i].nodeNum};
+            portENTER_CRITICAL(&s_mux);
+            s_layout = c;
+            s_layoutSrc = lh.h.src;
+            uint8_t myHops = s_nt.hopsToBase(C.isBase);
+            portEXIT_CRITICAL(&s_mux);
+            if (!C.isBase && lh.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, lh.ttl)) {
+                Frame f;
+                f.len = (uint16_t)len;
+                memcpy(f.buf, data, len);
+                PLayoutHead* ph = (PLayoutHead*)f.buf;
+                ph->ttl--;
+                ph->h.src = s_id;
+                sealFrame(f.buf, f.len, s_key);
+                xQueueSend(s_relayQ, &f, 0);
+            }
         }
         return;
     }
@@ -302,6 +360,7 @@ void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon
     s_onDisp = onDisp;
     s_onIdent = onIdent;
     s_dispOn = cfg.displayOn;
+    loadLocal();
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     s_id = nodeIdFromMac(mac);
@@ -390,6 +449,62 @@ void nodeSendDisplay(uint16_t target, bool on) {
 }
 const ClusterElect& nodeElect() { return s_el; }
 
+bool nodeCopyLayout(LayoutCache& out) {
+    portENTER_CRITICAL(&s_mux);
+    out = s_layout;
+    portEXIT_CRITICAL(&s_mux);
+    return out.valid;
+}
+
+void nodeSendLayout(const PLayoutHead& h0, const PLayoutNode* nodes, int n) {
+    if (n < 0) n = 0;
+    if (n > kMaxNodes) n = kMaxNodes;
+    Frame f;
+    PLayoutHead h = h0;
+    h.h.magic = kMagicP;
+    h.h.ver = kPVer;
+    h.h.type = PT_LAYOUT;
+    h.h.group = s_key.id;
+    h.h.src = s_id;
+    h.n = (uint8_t)n;
+    if (h.ttl == 0) h.ttl = kTtl;
+    memcpy(f.buf, &h, sizeof(h));
+    if (n && nodes) memcpy(f.buf + sizeof(h), nodes, n * sizeof(PLayoutNode));
+    f.len = (uint16_t)layoutSize(n);
+    sealFrame(f.buf, f.len, s_key);
+    radioEspNowBroadcast(f.buf, f.len);
+    // cache our own copy
+    LayoutCache c;
+    c.valid = true;
+    c.seq = h.seq;
+    c.originId = h.originId;
+    c.bearingDeg = h.bearingx10 / 10.f;
+    c.range.rssi0 = h.rssi0x10 / 10.f;
+    c.range.pathN = h.pathNx10 / 10.f;
+    c.range.d0M = h.d0cm / 100.f;
+    c.range.calibrated = h.cal != 0;
+    c.units = h.units ? UNIT_FT : UNIT_M;
+    c.n = n;
+    for (int i = 0; i < n; i++)
+        c.nodes[i] = {nodes[i].id, nodes[i].xcm, nodes[i].ycm, nodes[i].nodeNum};
+    portENTER_CRITICAL(&s_mux);
+    s_layout = c;
+    s_layoutSrc = s_id;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void nodeSetOrient(float deg) {
+    while (deg > 180) deg -= 360;
+    while (deg < -180) deg += 360;
+    s_orientDeg = deg;
+    saveLocal();
+}
+float nodeOrient() { return s_orientDeg; }
+void nodeSetUnits(Units u) {
+    s_units = u;
+    saveLocal();
+}
+Units nodeUnits() { return s_units; }
 
 }  // namespace perim
 }  // namespace csi

@@ -74,16 +74,27 @@ static void sendWave() {
 static void sendPerim() {
     static perim::PerimMap m;
     String o;
-    char b[256];
+    char b[512];
     if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
     app::perimCopy(m);
     uint32_t now = millis();
     snprintf(b, sizeof(b),
-             "{\"on\":true,\"base\":%u,\"shape\":\"%s\",\"circleN\":%u,\"need\":%d,\"ready\":%d,"
-             "\"waiting\":%s,\"theme\":\"%s\",\"screens\":%s,\"master\":%s,\"node\":%u,\"nodes\":[",
-             m.baseId, perim::shapeName(m.shape), m.circleN, m.needCount(), m.readyCount(),
+             "{\"on\":true,\"base\":%u,\"shape\":\"%s\",\"resolved\":\"%s\",\"circleN\":%u,"
+             "\"need\":%d,\"ready\":%d,\"live\":%d,"
+             "\"waiting\":%s,\"theme\":\"%s\",\"screens\":%s,\"master\":%s,\"node\":%u,"
+             "\"units\":\"%s\",\"cal\":%s,\"area\":%.2f,\"peri\":%.2f,\"metric\":%s,"
+             "\"view\":\"%s\",\"grid\":\"%s\",\"gdiv\":%u,\"wedges\":%u,\"rings\":%u,"
+             "\"bearing\":%.1f,\"nodes\":[",
+             m.baseId, perim::shapeName(m.shape), perim::shapeName(m.resolved()), m.circleN,
+             m.needCount(), m.readyCount(), m.liveCount(),
              m.waiting() ? "true" : "false", app::perimTheme() == app::THEME_RETRO ? "retro" : "color",
-             app::perimDisplaysOn() ? "true" : "false", app::perimIsMaster() ? "true" : "false", app::perimNodeNum());
+             app::perimDisplaysOn() ? "true" : "false", app::perimIsMaster() ? "true" : "false", app::perimNodeNum(),
+             perim::unitLenSuffix(m.units), m.metricCalibrated ? "true" : "false",
+             perim::toDispArea(m.areaM2, m.units), perim::toDispLen(m.perimM, m.units),
+             m.metricReady ? "true" : "false",
+             m.view == perim::VIEW_LINKS ? "links" : m.view == perim::VIEW_GRID ? "grid" : "both",
+             m.grid.kind == perim::GRID_PIE ? "pie" : "square",
+             m.grid.nDiv, m.grid.nWedge, m.grid.nRing, m.layoutBearingDeg);
     o += b;
     bool first = true;
     for (auto& n : m.nodes) {
@@ -91,7 +102,7 @@ static void sendPerim() {
         snprintf(b, sizeof(b),
                  "%s{\"id\":%u,\"x\":%d,\"y\":%d,\"v\":%u,\"h\":%u,\"age\":%u,\"num\":%u,\"slot\":%d,"
                  "\"locked\":%s,\"placed\":%s,\"scr\":%s}",
-                 first ? "" : ",", n.id, n.x, n.y, n.vbat, n.hops,
+                 first ? "" : ",", n.id, n.hadPos ? n.dx : n.x, n.hadPos ? n.dy : n.y, n.vbat, n.hops,
                  (unsigned)(n.lastMs ? (now - n.lastMs) / 1000 : 9999), n.nodeNum, (int)n.slot,
                  n.slotLocked ? "true" : "false", n.placed ? "true" : "false",
                  app::perimNodeDisplayOn(n.id) ? "true" : "false");
@@ -111,6 +122,25 @@ static void sendPerim() {
              c.active ? "true" : "false", c.x, c.y, c.trend, c.strength);
     o += b;
     for (int i = 0; i < m.trailN; i++) { snprintf(b, sizeof(b), "%s[%.0f,%.0f]", i ? "," : "", m.trailX[i], m.trailY[i]); o += b; }
+    o += "],\"cells\":[";
+    for (int i = 0; i < m.nCells; i++) {
+        const char* stt = m.cells[i].state == perim::CELL_MOVE ? "move" :
+                          m.cells[i].state == perim::CELL_OCCUPIED ? "occ" : "idle";
+        snprintf(b, sizeof(b), "%s{\"a\":%u,\"b\":%u,\"s\":\"%s\",\"m\":%.2f,\"o\":%.2f}",
+                 i ? "," : "", m.cells[i].a, m.cells[i].b, stt, m.cells[i].scoreMove, m.cells[i].scoreOcc);
+        o += b;
+    }
+    o += "],\"gbox\":[";
+    snprintf(b, sizeof(b), "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f", m.grid.minX, m.grid.minY, m.grid.maxX, m.grid.maxY,
+             m.grid.cx, m.grid.cy);
+    o += b;
+    o += "],\"sides\":[";
+    for (int i = 0; i < m.nSides; i++) {
+        snprintf(b, sizeof(b), "%s{\"a\":%u,\"b\":%u,\"d\":%.2f,\"u\":%.2f,\"tape\":%s}",
+                 i ? "," : "", m.sideA[i], m.sideB[i], perim::toDispLen(m.sideM[i], m.units),
+                 perim::toDispLen(m.sideUnc[i], m.units), m.sideTape[i] ? "true" : "false");
+        o += b;
+    }
     o += "]}";
     s_srv.send(200, "application/json", o);
 }
@@ -156,6 +186,45 @@ void begin() {
         int id = s_srv.hasArg("id") ? s_srv.arg("id").toInt() : 0;
         bool on = !s_srv.hasArg("on") || s_srv.arg("on") != "0";
         app::perimSetDisplays((uint16_t)id, on);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/units", HTTP_POST, [] {
+        const String u = s_srv.hasArg("u") ? s_srv.arg("u") : "m";
+        app::perimSetUnits(u == "ft" ? perim::UNIT_FT : perim::UNIT_M);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/view", HTTP_POST, [] {
+        const String v = s_srv.hasArg("v") ? s_srv.arg("v") : "both";
+        app::perimSetView(v == "links" ? perim::VIEW_LINKS : v == "grid" ? perim::VIEW_GRID : perim::VIEW_BOTH);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/grid", HTTP_POST, [] {
+        const String k = s_srv.hasArg("k") ? s_srv.arg("k") : "square";
+        int n = s_srv.hasArg("n") ? s_srv.arg("n").toInt() : 0;
+        int w = s_srv.hasArg("wedges") ? s_srv.arg("wedges").toInt() : 0;
+        int r = s_srv.hasArg("rings") ? s_srv.arg("rings").toInt() : 0;
+        app::perimSetGrid(k == "pie" ? perim::GRID_PIE : perim::GRID_SQUARE, (uint8_t)n, (uint8_t)w, (uint8_t)r);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/cal", HTTP_POST, [] {
+        float d = s_srv.hasArg("d") ? s_srv.arg("d").toFloat() : 0;
+        float rssi = s_srv.hasArg("rssi") ? s_srv.arg("rssi").toFloat() : -45;
+        if (d <= 0) { s_srv.send(400, "application/json", "{\"ok\":false}"); return; }
+        app::perimCalibrate(d, rssi);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/tape", HTTP_POST, [] {
+        int a = s_srv.hasArg("a") ? s_srv.arg("a").toInt() : -1;
+        int b = s_srv.hasArg("b") ? s_srv.arg("b").toInt() : -1;
+        float d = s_srv.hasArg("m") ? s_srv.arg("m").toFloat() : 0;
+        if (a < 0 || b < 0) { s_srv.send(400, "application/json", "{\"ok\":false}"); return; }
+        if (d <= 0) app::perimClearTape((uint16_t)a, (uint16_t)b);
+        else app::perimSetTape((uint16_t)a, (uint16_t)b, d);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/bearing", HTTP_POST, [] {
+        float deg = s_srv.hasArg("deg") ? s_srv.arg("deg").toFloat() : 0;
+        app::perimSetBearing(deg);
         s_srv.send(200, "application/json", "{\"ok\":true}");
     });
     s_srv.onNotFound([] { s_srv.send(404, "text/plain", "not found"); });

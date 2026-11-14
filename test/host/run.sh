@@ -9,8 +9,10 @@ if [ -z "$CXX" ]; then
 fi
 $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/csi_dsp.cpp src/common/sensing.cpp test/host/test_dsp.cpp -o test/host/build/test_dsp -lm
 ./test/host/build/test_dsp
-$CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/csi_dsp.cpp src/common/perimeter.cpp src/common/bitbit.cpp test/host/test_perimeter.cpp -o test/host/build/test_perimeter -lm
+$CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/csi_dsp.cpp src/common/perimeter.cpp src/common/perim_geom.cpp src/common/bitbit.cpp test/host/test_perimeter.cpp -o test/host/build/test_perimeter -lm
 ./test/host/build/test_perimeter
+$CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/perim_geom.cpp test/host/test_geom.cpp -o test/host/build/test_geom -lm
+./test/host/build/test_geom
 $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/bitbit.cpp test/host/test_bitbit.cpp -o test/host/build/test_bitbit -lm
 ./test/host/build/test_bitbit
 $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/bitbit.cpp src/common/tripwire_anim.cpp test/host/test_tripwire.cpp -o test/host/build/test_tripwire -lm
@@ -18,4 +20,4 @@ $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/bitbit.cpp src/commo
 # synthetic log generator for tools/csi_tool.py (optional)
 $CXX -std=gnu++17 -O2 -Isrc/common src/common/csi_dsp.cpp src/common/sensing.cpp test/host/sim_log.cpp -o test/host/build/sim_log -lm
 # PERIMETER MODE simulator (6-8 node ring + walker) for tools/make_media.py
-$CXX -std=gnu++17 -O2 -Wall -Isrc/common src/common/csi_dsp.cpp src/common/perimeter.cpp test/host/sim_perimeter.cpp -o test/host/build/sim_perimeter -lm
+$CXX -std=gnu++17 -O2 -Wall -Isrc/common src/common/csi_dsp.cpp src/common/perimeter.cpp src/common/perim_geom.cpp test/host/sim_perimeter.cpp -o test/host/build/sim_perimeter -lm

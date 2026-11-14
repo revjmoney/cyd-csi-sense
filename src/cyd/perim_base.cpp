@@ -22,7 +22,7 @@ static bool s_active = false;
 static bool s_master = false;
 static uint16_t s_self;
 static uint32_t s_group;
-static LayoutShape s_shape = SHAPE_CIRCLE;
+static LayoutShape s_shape = SHAPE_AUTO;
 static uint8_t s_circleN = 6;
 static UiTheme s_theme = THEME_COLOR;
 static bool s_dispAll = true;
@@ -40,9 +40,23 @@ struct SavedPos {  // layout v2
 static void saveLayout() {
     Preferences pr;
     pr.begin("perimpos", false);
-    pr.putUChar("ver", 2);
+    pr.putUChar("ver", 3);
     pr.putUChar("shape", (uint8_t)s_shape);
     pr.putUChar("circN", s_circleN);
+    if (s_map) {
+        pr.putUChar("units", (uint8_t)s_map->units);
+        pr.putFloat("bearing", s_map->layoutBearingDeg);
+        pr.putFloat("rssi0", s_map->range.rssi0);
+        pr.putFloat("pathN", s_map->range.pathN);
+        pr.putFloat("d0", s_map->range.d0M);
+        pr.putUChar("cal", s_map->range.calibrated ? 1 : 0);
+        pr.putUChar("view", (uint8_t)s_map->view);
+        pr.putUChar("gkind", (uint8_t)s_map->grid.kind);
+        pr.putUChar("gdiv", s_map->grid.nDiv);
+        pr.putUChar("gwedge", s_map->grid.nWedge);
+        pr.putUChar("gring", s_map->grid.nRing);
+        pr.putBytes("tapes", s_map->tapes, s_map->nTapes * sizeof(TapeOv));
+    }
     SavedPos p[kMaxNodes];
     int n = 0;
     if (s_map) {
@@ -94,15 +108,48 @@ static void loadLayout() {
     Preferences pr;
     if (!pr.begin("perimpos", true)) return;
     uint8_t ver = pr.getUChar("ver", 1);
-    s_shape = (LayoutShape)pr.getUChar("shape", SHAPE_CIRCLE);
+    s_shape = (LayoutShape)pr.getUChar("shape", SHAPE_AUTO);
     if (s_shape >= SHAPE_COUNT) s_shape = SHAPE_CIRCLE;
     s_circleN = pr.getUChar("circN", 6);
     if (s_circleN < 3) s_circleN = 3;
     SavedPos p[kMaxNodes];
     size_t len = pr.getBytes("pos", p, sizeof(p));
+    Units units = UNIT_M;
+    float bearing = 0;
+    RangeModel rm;
+    MapView view = VIEW_BOTH;
+    GridKind gk = GRID_SQUARE;
+    uint8_t gdiv = 6, gwedge = 8, gring = 2;
+    TapeOv tp[kMaxTapes];
+    int nt = 0;
+    bool haveV3 = ver >= 3;
+    if (haveV3) {
+        units = pr.getUChar("units", 0) ? UNIT_FT : UNIT_M;
+        bearing = pr.getFloat("bearing", 0);
+        rm.rssi0 = pr.getFloat("rssi0", rm.rssi0);
+        rm.pathN = pr.getFloat("pathN", rm.pathN);
+        rm.d0M = pr.getFloat("d0", rm.d0M);
+        rm.calibrated = pr.getUChar("cal", 0) != 0;
+        view = (MapView)pr.getUChar("view", VIEW_BOTH);
+        gk = (GridKind)pr.getUChar("gkind", GRID_SQUARE);
+        gdiv = pr.getUChar("gdiv", 6);
+        gwedge = pr.getUChar("gwedge", 8);
+        gring = pr.getUChar("gring", 2);
+        size_t tl = pr.getBytes("tapes", tp, sizeof(tp));
+        nt = (int)(tl / sizeof(TapeOv));
+    }
     pr.end();
     if (!s_map) return;
     s_map->setShape(s_shape, s_circleN);
+    if (haveV3) {
+        s_map->setUnits(units);
+        s_map->setBearing(bearing);
+        s_map->setRangeModel(rm);
+        s_map->setView(view);
+        s_map->setGrid(gk, gdiv, gwedge, gring);
+        for (int i = 0; i < nt; i++)
+            if (tp[i].used) s_map->setTapeLink(tp[i].a, tp[i].b, tp[i].meters);
+    }
     if (ver >= 2) {
         int n = (int)(len / sizeof(SavedPos));
         for (int i = 0; i < n; i++) {
@@ -175,7 +222,37 @@ static void mapTask(void*) {
         s_map->touchNode(s_self, 0, 0, PF_BASE | PF_HAS_DISPLAY | (s_dispAll ? PF_DISP_ON : 0), now,
                          nodeNumber(), nodeJoinSeq());
         s_map->update(now);
+        // Flood a compact layout so followers can show estimated distance / bearing.
+        static uint16_t s_laySeq = 0;
+        static uint32_t s_lastLay = 0;
+        bool send = (now - s_lastLay > 2000) || s_map->layoutDirty;
+        PLayoutHead lh = {};
+        PLayoutNode rows[kMaxNodes];
+        int nr = 0;
+        if (send) {
+            s_lastLay = now;
+            lh.seq = ++s_laySeq;
+            lh.ttl = kTtl;
+            lh.rssi0x10 = (int16_t)(s_map->range.rssi0 * 10.f);
+            lh.pathNx10 = (int16_t)(s_map->range.pathN * 10.f);
+            lh.d0cm = (int16_t)(s_map->range.d0M * 100.f);
+            lh.bearingx10 = (int16_t)(s_map->layoutBearingDeg * 10.f);
+            lh.cal = s_map->range.calibrated ? 1 : 0;
+            lh.units = (uint8_t)s_map->units;
+            lh.originId = s_map->baseId;
+            for (auto& n : s_map->nodes) {
+                if (!n.used || !n.hasMetric) continue;
+                if (n.nodeNum == 1) lh.originId = n.id;
+                float cmx = n.xm * 100.f, cmy = n.ym * 100.f;
+                if (cmx > 32767) cmx = 32767;
+                if (cmx < -32768) cmx = -32768;
+                if (cmy > 32767) cmy = 32767;
+                if (cmy < -32768) cmy = -32768;
+                rows[nr++] = {n.id, (int16_t)cmx, (int16_t)cmy, n.nodeNum, 0};
+            }
+        }
         xSemaphoreGive(s_mux);
+        if (send && nr >= 1) nodeSendLayout(lh, rows, nr);
     }
 }
 
@@ -299,5 +376,72 @@ bool perimNodeDisplayOn(uint16_t id) {
         if (s_dispOv[i].id == id) return s_dispOv[i].on != 0;
     return s_dispAll;
 }
+
+void perimSetUnits(Units u) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setUnits(u);
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+Units perimUnits() { return s_map ? s_map->units : UNIT_M; }
+
+void perimSetBearing(float deg) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setBearing(deg);
+        s_map->layout();
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+float perimBearing() { return s_map ? s_map->layoutBearingDeg : 0; }
+
+void perimCalibrate(float dMeters, float rssiAtD) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->calibrate(dMeters, rssiAtD);
+        s_map->layout();
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+void perimSetTape(uint16_t a, uint16_t b, float meters) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setTapeLink(a, b, meters);
+        s_map->layout();
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+void perimClearTape(uint16_t a, uint16_t b) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->clearTapeLink(a, b);
+        s_map->layout();
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+void perimSetGrid(GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setGrid(k, nDiv, nWedge, nRing);
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+void perimSetView(MapView v) {
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setView(v);
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    }
+}
+MapView perimView() { return s_map ? s_map->view : VIEW_BOTH; }
+GridKind perimGridKind() { return s_map ? s_map->grid.kind : GRID_SQUARE; }
 
 }  // namespace app

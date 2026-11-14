@@ -35,14 +35,31 @@ footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top
 <section class="card"><h2>Presence</h2><div id="ct" class="contact"></div><div id="st" class="state">...</div>
 <div class="mono">motion <span id="ml"></span></div><div class="bar"><i id="mb"></i><b></b></div>
 <div class="mono" id="br">breathing --</div><div class="mono" id="zn">zone --</div><div class="warn" id="dw">baseline drift: rebaseline</div></section>
-<section class="card" id="pc" style="display:none"><h2>Perimeter map <small>link lines only, no range/bearing · auto positions are approximate</small></h2>
+<section class="card" id="pc" style="display:none"><h2>Perimeter map <small>RSSI ranges are estimates (est. ±) · layout bearing is relative to node 1, not sensing · grid is approximate (resolution depends on link density) · auto positions are approximate</small></h2>
 <canvas id="pm" width="420" height="420"></canvas>
 <p id="pwait" class="dim"></p>
 <p>
-<select id="pshape"><option>triangle</option><option>square</option><option selected>circle</option><option>octagon</option></select>
+<select id="pshape"><option>auto</option><option>line</option><option>triangle</option><option>square</option><option>pentagon</option><option>hexagon</option><option>heptagon</option><option>octagon</option><option>circle</option></select>
 N <input id="pcn" type="number" min="3" max="16" value="6" style="width:3.5em;background:#000;color:var(--or);border:1px solid var(--or)">
 <button id="pset">Set shape</button>
-<button id="pauto">Auto-arrange</button>
+<button id="pauto">Clear manual slots</button>
+</p>
+<p id="pdims" class="mono dim"></p>
+<p>
+View <select id="pview"><option value="links">links</option><option value="grid">grid</option><option value="both" selected>both</option></select>
+<button id="pviewset">Set view</button>
+Grid <select id="pgrid"><option value="square">square</option><option value="pie">pie / wedges</option></select>
+cells <input id="pgdiv" type="number" min="2" max="8" value="6" style="width:3em;background:#000;color:var(--or);border:1px solid var(--or)">
+wedges <input id="pgw" type="number" min="2" max="16" value="8" style="width:3em;background:#000;color:var(--or);border:1px solid var(--or)">
+rings <input id="pgr" type="number" min="1" max="4" value="2" style="width:3em;background:#000;color:var(--or);border:1px solid var(--or)">
+<button id="pgridset">Set grid</button>
+</p>
+<p>
+Units <select id="punits"><option value="m">metres</option><option value="ft">feet</option></select>
+<button id="punitset">Set units</button>
+CAL d <input id="pcald" type="number" step="0.1" value="3" style="width:4em;background:#000;color:var(--or);border:1px solid var(--or)">
+RSSI <input id="pcalr" type="number" value="-45" style="width:4em;background:#000;color:var(--or);border:1px solid var(--or)">
+<button id="pcal">Calibrate</button>
 </p>
 <p>
 Theme <select id="ptheme"><option value="color">color</option><option value="retro">retro 1-bit</option></select>
@@ -97,7 +114,33 @@ function perim(){try{const P=PD;if(!P)return;$('pc').style.display=P.on?'block':
 const c=$('pm').getContext('2d'),W=420,k=(W-40)/1000,X=v=>20+v*k;c.fillStyle='#000';c.fillRect(0,0,W,W);
 c.strokeStyle='#222';c.beginPath();c.arc(W/2,W/2,95,0,7);c.stroke();c.beginPath();c.arc(W/2,W/2,190,0,7);c.stroke();
 const N={};P.nodes.forEach(n=>N[n.id]=n);
-P.links.forEach(([a,b,s])=>{if(!N[a]||!N[b])return;c.strokeStyle=lc(s);c.lineWidth=s>=1?3:1;c.beginPath();c.moveTo(X(N[a].x),X(N[a].y));c.lineTo(X(N[b].x),X(N[b].y));c.stroke()});
+const view=P.view||'both';
+const box=P.gbox||[0,0,1000,1000,500,500];
+if(view!=='links'&&P.cells){
+  const blink=((Date.now()/220)|0)&1;
+  P.cells.forEach(cell=>{
+    const col=cell.s==='move'?(blink?'#ff5a10':OR):cell.s==='occ'?'#9a5400':'#222';
+    c.fillStyle=col;c.strokeStyle='#333';
+    if((P.grid||'square')==='pie'){
+      const Wg=P.wedges||8,Rg=P.rings||2;
+      const cx=box[4],cy=box[5];
+      const maxR=Math.hypot(Math.max(Math.abs(box[0]-cx),Math.abs(box[2]-cx)),Math.max(Math.abs(box[1]-cy),Math.abs(box[3]-cy)))||1;
+      const r0=(cell.b/Rg)*maxR,r1=((cell.b+1)/Rg)*maxR;
+      const a0=(cell.a/Wg)*Math.PI*2,a1=((cell.a+1)/Wg)*Math.PI*2;
+      c.beginPath();
+      c.arc(X(cx),X(cy),r1*k,a0,a1);
+      c.arc(X(cx),X(cy),r0*k,a1,a0,true);
+      c.closePath();
+      if(cell.s==='idle')c.stroke();else c.fill();
+    }else{
+      const d=P.gdiv||6,x0=box[0],y0=box[1],x1=box[2],y1=box[3];
+      const cw=(x1-x0)/d,ch=(y1-y0)/d;
+      const rx=X(x0+cell.a*cw),ry=X(y0+cell.b*ch),rw=X(x0+(cell.a+1)*cw)-rx,rh=X(y0+(cell.b+1)*ch)-ry;
+      if(cell.s==='idle')c.strokeRect(rx,ry,rw,rh);else c.fillRect(rx,ry,rw,rh);
+    }
+  });
+}
+if(view!=='grid')P.links.forEach(([a,b,s])=>{if(!N[a]||!N[b])return;c.strokeStyle=lc(s);c.lineWidth=s>=1?3:1;c.beginPath();c.moveTo(X(N[a].x),X(N[a].y));c.lineTo(X(N[b].x),X(N[b].y));c.stroke()});
 c.lineWidth=2;c.strokeStyle='#a01010';c.beginPath();P.trail.forEach(([x,y],i)=>i?c.lineTo(X(x),X(y)):c.moveTo(X(x),X(y)));c.stroke();
 c.font='11px monospace';c.textAlign='center';
 P.nodes.forEach(n=>{const al=n.age<10;c.fillStyle=n.id==P.base?OR:al?TX:'#464646';
@@ -106,8 +149,15 @@ c.fillStyle='#8c8c8c';c.fillText((n.id&255).toString(16).toUpperCase().padStart(
 if(P.c.on){if(!lockT)lockT=Date.now();const a=Math.min(1,(Date.now()-lockT)/600),r=12+30*(1-a),x=X(P.c.x),y=X(P.c.y),k2=6;
 c.strokeStyle=RD;c.lineWidth=2;c.beginPath();[[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([sx,sy])=>{c.moveTo(x+sx*r,y+sy*(r-k2));c.lineTo(x+sx*r,y+sy*r);c.lineTo(x+sx*(r-k2),y+sy*r)});c.stroke();
 c.fillStyle=RD;if(a<1||(Date.now()/300|0)%2)c.fillText((a<1?'ACQUIRING':'LOCK')+' · CONTACT est.'+(P.c.t>0?' -> base':P.c.t<0?' away':''),x,y-r-6)}else lockT=0;
-if($('pwait'))$('pwait').textContent=(P.shape||'')+(P.waiting?(' · waiting for nodes '+P.ready+'/'+P.need):(' · '+P.ready+' nodes'))+' · auto positions are approximate';
+if($('pwait'))$('pwait').textContent=(P.shape||'')+(P.resolved&&P.shape==='auto'?(' → '+P.resolved):'')+(P.waiting?(' · waiting, '+P.live+' live'):(' · '+P.live+' live / '+P.ready+' followers'))+' · auto positions are approximate';
+if($('pdims'))$('pdims').textContent=(P.metric?(('A '+P.area.toFixed(1)+' '+(P.units==='ft'?'ft2':'m2')+'  P '+P.peri.toFixed(1)+' '+(P.units||'m')+(P.cal?'':'  uncal.'))+' est. ±'):'range uncal. — CAL at a known distance')+' · grid approx., resolution depends on link density · brg rel. n1, not sensing';
 if($('pshape')&&P.shape)$('pshape').value=P.shape;
+if($('pview')&&P.view)$('pview').value=P.view;
+if($('pgrid')&&P.grid)$('pgrid').value=P.grid;
+if($('punits')&&P.units)$('punits').value=P.units;
+if($('pgdiv')&&P.gdiv)$('pgdiv').value=P.gdiv;
+if($('pgw')&&P.wedges)$('pgw').value=P.wedges;
+if($('pgr')&&P.rings)$('pgr').value=P.rings;
 if($('pcn')&&P.circleN)$('pcn').value=P.circleN;
 if($('ptheme')&&P.theme)$('ptheme').value=P.theme;
 if($('pslots')){$('pslots').innerHTML=(P.nodes||[]).map(n=>'<div data-id="'+n.id+'" data-slot="'+(n.slot==null?-1:n.slot)+'" data-scr="'+(n.scr?1:0)+'">n'+(n.num||'—')+' id '+n.id+' slot '+(n.locked?n.slot:(n.placed?'xy':'AUTO'))+' <button class="pslot">slot+</button> <button class="pscr">'+(n.scr?'screen on':'screen off')+'</button></div>').join('');$('pslots').onclick=e=>{const r=e.target.closest('div[data-id]');if(!r)return;const id=r.dataset.id;if(e.target.classList.contains('pslot'))fetch('/api/perim/slot?id='+id+'&slot='+(+r.dataset.slot+1),{method:'POST'});if(e.target.classList.contains('pscr'))fetch('/api/perim/display?id='+id+'&on='+(r.dataset.scr==='1'?'0':'1'),{method:'POST'});};}
@@ -121,4 +171,8 @@ $('pset').onclick=()=>fetch('/api/perim/shape?s='+$('pshape').value+'&n='+$('pcn
 $('pauto').onclick=()=>fetch('/api/perim/auto',{method:'POST'});
 $('pthset').onclick=()=>fetch('/api/perim/theme?t='+$('ptheme').value,{method:'POST'});
 $('pall').onclick=()=>{if(!PD)return;fetch('/api/perim/display?id=0&on='+(PD.screens?'0':'1'),{method:'POST'})};
+$('pviewset').onclick=()=>fetch('/api/perim/view?v='+$('pview').value,{method:'POST'});
+$('pgridset').onclick=()=>fetch('/api/perim/grid?k='+$('pgrid').value+'&n='+$('pgdiv').value+'&wedges='+$('pgw').value+'&rings='+$('pgr').value,{method:'POST'});
+$('punitset').onclick=()=>fetch('/api/perim/units?u='+$('punits').value,{method:'POST'});
+$('pcal').onclick=()=>fetch('/api/perim/cal?d='+$('pcald').value+'&rssi='+$('pcalr').value,{method:'POST'});
 </script></body></html>

@@ -17,6 +17,7 @@
 // The ping session and ESP-NOW setup are adapted from Espressif esp-csi (Apache-2.0),
 // see src/common/csi_radio.cpp and NOTICE.md.
 #include <Arduino.h>
+#include <math.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -213,9 +214,40 @@ static void printPerimStatus() {
                   (unsigned)st.rejected, (unsigned)st.csi, (unsigned)st.dropped, CFG_PERIM_LOW_POWER ? " LOWPOWER" : "");
     perim::LinkView lv[perim::kMaxNbr];
     int n = perim::nodeLinks(lv, perim::kMaxNbr);
-    for (int i = 0; i < n; i++)
-        Serial.printf("[node]   link %04X->me score %.2f%s rssi %.0f %.1f/s hops %u vbat %u\n", lv[i].id, lv[i].score,
+    perim::LayoutCache lc;
+    bool haveLay = perim::nodeCopyLayout(lc);
+    perim::Units u = perim::nodeUnits();
+    const char* us = perim::unitLenSuffix(u);
+    auto findRow = [&](uint16_t id, float& x, float& y) -> bool {
+        if (!haveLay) return false;
+        for (int k = 0; k < lc.n; k++)
+            if (lc.nodes[k].id == id) { x = lc.nodes[k].xcm / 100.f; y = lc.nodes[k].ycm / 100.f; return true; }
+        return false;
+    };
+    float mx = 0, my = 0;
+    bool haveMe = findRow(st.id, mx, my);
+    for (int i = 0; i < n; i++) {
+        Serial.printf("[node]   link %04X->me score %.2f%s rssi %.0f %.1f/s hops %u vbat %u", lv[i].id, lv[i].score,
                       lv[i].calibrated ? "" : " (calibrating)", lv[i].rssi, lv[i].rate, lv[i].hops, lv[i].vbat);
+        perim::RangeModel rm = haveLay ? lc.range : perim::RangeModel();
+        perim::LinkRange lr = perim::linkRange(st.id, lv[i].id, lv[i].rssi, rm, nullptr, 0);
+        float px, py;
+        bool haveP = findRow(lv[i].id, px, py);
+        if (haveMe && haveP) {
+            float dx = px - mx, dy = py - my;
+            float d = sqrtf(dx * dx + dy * dy);
+            float ang = atan2f(dy, dx) * 180.f / 3.14159265f - perim::nodeOrient();
+            while (ang < 0) ang += 360;
+            while (ang >= 360) ang -= 360;
+            Serial.printf("  dist %.1f %s %sest.  bearing %.0f deg (layout, not sensing)",
+                          perim::toDispLen(d, u), us, rm.calibrated ? "" : "uncal. ", ang);
+        } else if (lr.valid) {
+            Serial.printf("  dist %.1f %s %sest. ± %.1f %s",
+                          perim::toDispLen(lr.meters, u), us, lr.calibrated ? "" : "uncal. ",
+                          perim::toDispLen(lr.uncert, u), us);
+        }
+        Serial.printf("\n");
+    }
 }
 
 static void printStatus() {
@@ -249,7 +281,10 @@ static void handleSerial() {
         else if (!strcmp(line, "csv off")) s_csv = false;
         else if (!strcmp(line, "rebase") && s_perim) perim::nodeRebaseline();
         else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); ESP.restart(); }
-        else Serial.println("commands: status | mode 0|1|2|3 | rebase | tx <hz> | ping <hz> | chan <1-13> | csv on|off | factory");
+        else if (!strcmp(line, "units m")) perim::nodeSetUnits(perim::UNIT_M);
+        else if (!strcmp(line, "units ft")) perim::nodeSetUnits(perim::UNIT_FT);
+        else if (sscanf(line, "orient %d", &v) == 1) perim::nodeSetOrient((float)v);
+        else Serial.println("commands: status | mode 0|1|2|3 | rebase | tx <hz> | ping <hz> | chan <1-13> | csv on|off | units m|ft | orient <deg> | factory");
     }
 }
 

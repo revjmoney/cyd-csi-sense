@@ -8,7 +8,7 @@
 
 namespace csi {
 
-#define CSI_SENSE_VERSION "0.3.0"
+#define CSI_SENSE_VERSION "0.4.0"
 #define CSI_SENSE_ATTRIB "CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com)"
 
 enum FieldMode : uint8_t { MODE_ROUTER = 0, MODE_HOTSPOT = 1, MODE_STANDALONE = 2, MODE_PERIMETER = 3, MODE_COUNT };
