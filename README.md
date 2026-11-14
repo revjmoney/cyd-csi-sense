@@ -77,7 +77,7 @@ Details and the bugs found on the way are in [docs/devlog](docs/devlog/).
 | – | double-sided tape / screws | rigid mounting at chest height | a board that wobbles reads as motion |
 | | **PERIMETER MODE, per node** | | |
 | 1 | ESP32 dev board; for range: **ESP32-WROOM-32U / -DA** with an external antenna | node | any count, 3+ to make a ring |
-| 1 | 2.4 GHz dipole (2–5 dBi) + u.FL-to-SMA pigtail | node range | only for the -32U boards; 30–100 m+ in the open |
+| 1 | 2.4 GHz dipole (2–5 dBi) + u.FL-to-SMA pigtail | node range | only for the -32U boards; recommended for longer links (range not yet measured with this project, see checklist step 26) |
 | 1 | USB power bank, or 18650 cell + holder + TP4056-type charger/protection board | battery | about a day per 3000 mAh (not measured) |
 | 2 | 100 kΩ resistors | battery voltage divider into GPIO35 | optional, enables the voltage readout |
 | 1 | small weatherproof box | outdoor nodes | keep metal away from the antenna |
@@ -145,10 +145,12 @@ group key. Synthetic radio and CSI model: not measured data.*
   link crosses are blind: in the simulation the walker was flagged 77% of the time inside the ring, and the
   estimate was off by about 5 m on average, because a 15 m ring has big gaps between links. More nodes, or
   nodes across the middle, close the gaps.
-- **Link range depends on antennas.** PCB-antenna dev boards manage maybe 10–30 m between units outdoors (less
-  through walls and bodies). **External-antenna ESP32s (ESP32-WROOM-32U / -DA with a 2–5 dBi dipole) are recommended
-  for 30–100 m+ in the open**, mounted up high with a clear line of sight. The CYD's PCB antenna is the weakest
-  link: nodes it can't hear relay through the others.
+- **Link range depends on antennas, and hasn't been measured with this project yet.** External-antenna boards
+  (ESP32-WROOM-32U / -DA with a 2–5 dBi dipole), mounted up high with a clear line of sight, are recommended for
+  longer links. ESP-NOW is commonly reported to reach tens of meters or more in the open, but this hasn't been
+  measured with this project yet. PCB-antenna boards are expected to do less, especially through walls and bodies.
+  See checklist step 26 for range testing. The CYD's PCB antenna is the weakest link: nodes it can't hear relay
+  through the others.
 - The contact marker is a **guess from link geometry**, not a position. There is **no distance and no bearing**
   beyond which mapped links are disturbed, and the map is only as good as your placement.
 - Wind in bushes, animals and cars on a road all move the signal. The adaptive baseline absorbs slow changes; it

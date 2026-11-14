@@ -103,8 +103,8 @@ Want accuracy? Make links cross where people walk.
 ## Things to check on real hardware
 
 - Does `analogReadMilliVolts` + divider match a meter? What does a node draw at 240 vs 80 MHz?
-- Real link range with PCB antennas vs. -32U boards with dipoles (the README says 30–100 m+ in the open for
-  external antennas, which is the usual ESP-NOW figure, not something I've measured).
+- Real link range with PCB antennas vs. -32U boards with dipoles. ESP-NOW is commonly reported to reach tens of
+  meters or more in the open, but this hasn't been measured with this project yet (README checklist step 26).
 - Quiet-score margin outdoors (0.85 in the sim is closer to 1.0 than I'd like; `CFG_PERIM_K` is the knob).
 - Whether the LovyanGFX palette sprite renders the HUD colours the way the PIL mock-up shows them.
 - Beacon collisions with 10+ units at 5 Hz each (the ±10% jitter should spread them out).
