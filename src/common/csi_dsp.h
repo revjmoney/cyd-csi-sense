@@ -111,7 +111,7 @@ struct BreathResult {
     float snr = 0;  // peak power / mean power of the rest of 0.05..1.5 Hz
 };
 
-// series: nSeries series of n samples (row-major [series][n]) at fs Hz.
+// series: nSeries series of n samples (n power of two, 64..256) (row-major [series][n]) at fs Hz.
 // Detrends, Hann-windows, sums the power spectra and finds the strongest peak
 // in [fLo, fHi] (breathing 0.1..0.5 Hz = 6..30 breaths/min).
 BreathResult estimateBreathing(const float* series, int nSeries, int n, float fs,

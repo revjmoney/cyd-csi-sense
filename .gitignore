@@ -27,3 +27,4 @@ tools/out/
 .idea/
 *.swp
 .DS_Store
+src/cyd/web_index_gz.h

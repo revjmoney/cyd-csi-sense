@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
+// Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "engine.h"
+
+#include <Arduino.h>
+#include <ESPmDNS.h>
+#include <FS.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <string.h>
+
+#include "app_config.h"
+
+using namespace csi;
+
+namespace app {
+
+// ---------------- state ----------------
+static Settings S;
+static QueueHandle_t s_q;
+static LinkFrontEnd s_fe[kNumLinks];        // [1] unused on the CYD (helper does it)
+static LinkTracker* s_links;                // heap: ~17 KB each, too big for .bss
+static PresenceEngine s_pe;
+static ZoneModel& s_zones = *new ZoneModel;  // heap (~28 KB)
+static SemaphoreHandle_t s_zoneMux;
+static portMUX_TYPE s_snapMux = portMUX_INITIALIZER_UNLOCKED;
+static Snapshot s_snap;
+static float s_wave[kNumLinks][kSubcarriers];
+static uint32_t s_waveSeq[kNumLinks];
+static uint8_t s_motionHist[120];
+static int s_motionHead = 0, s_motionN = 0;
+
+static volatile uint8_t s_apMac[6], s_helperMac[6];
+static volatile bool s_haveAp = false, s_haveHelper = false;
+
+// helper link via ESP-NOW
+static portMUX_TYPE s_hlpMux = portMUX_INITIALIZER_UNLOCKED;
+static HelperFeat s_hlp;
+static volatile uint32_t s_hlpMs = 0;
+static volatile bool s_hlpNew = false;
+static uint16_t s_hlpLastBin = 0xffff;
+
+static bool s_joined = false, s_softAp = false;
+static bool s_hunting = false;
+static uint32_t s_lastApPktMs = 0;
+static volatile bool s_rebaseline = false;
+static bool s_driftWarn = false, s_apMoved = false;
+static ZoneResult s_zr;
+static uint32_t s_zoneMs = 0;
+
+// recording
+static volatile int s_recZone = -1;
+static volatile bool s_recCancel = false;
+static uint32_t s_recStart = 0, s_recLastSample = 0;
+static int s_recN = 0;
+static constexpr uint32_t kRecCountdownMs = 3000;
+
+Settings& settings() { return S; }
+ZoneModel& zones() { return s_zones; }
+void zonesLock() { xSemaphoreTake(s_zoneMux, portMAX_DELAY); }
+void zonesUnlock() { xSemaphoreGive(s_zoneMux); }
+
+static bool macEq(const volatile uint8_t* a, const uint8_t* b) {
+    for (int i = 0; i < 6; i++) if (a[i] != b[i]) return false;
+    return true;
+}
+static void setVol(volatile uint8_t* d, const uint8_t* s) { for (int i = 0; i < 6; i++) d[i] = s[i]; }
+
+// WiFi task: which link does this packet belong to?
+static int linkFilter(const uint8_t* mac) {
+    if (s_haveHelper && macEq(s_helperMac, mac)) return LINK_HELPER_CYD;
+    if (s_haveAp && macEq(s_apMac, mac)) return LINK_ROUTER_CYD;
+    return -1;
+}
+
+static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
+    if (len != (int)sizeof(HelperFeat)) return;
+    const HelperFeat* p = (const HelperFeat*)data;
+    if (p->magic != kMagic || p->type != MSG_HELPER_FEAT || p->ver != kProtoVer) return;
+    if (!s_haveHelper || !macEq(s_helperMac, mac)) {
+        setVol(s_helperMac, mac);
+        s_haveHelper = true;
+    }
+    portENTER_CRITICAL(&s_hlpMux);
+    memcpy(&s_hlp, p, sizeof(s_hlp));
+    s_hlpMs = millis();
+    s_hlpNew = true;
+    portEXIT_CRITICAL(&s_hlpMux);
+}
+
+// ---------------- zones storage ----------------
+static const char* kZoneFile = "/zones.bin";
+static constexpr uint32_t kZoneMagic = 0x5a4e4531;  // "ZNE1"
+
+static void zonesSave() {
+    File f = LittleFS.open(kZoneFile, "w");
+    if (!f) return;
+    uint32_t hdr[3] = {kZoneMagic, (uint32_t)kZoneDims, s_zones.count};
+    f.write((const uint8_t*)hdr, sizeof(hdr));
+    for (int z = 0; z < s_zones.count; z++) f.write((const uint8_t*)&s_zones.zones[z], sizeof(Zone));
+    f.close();
+}
+
+static void zonesLoad() {
+    s_zones.count = 0;
+    File f = LittleFS.open(kZoneFile, "r");
+    if (!f) return;
+    uint32_t hdr[3];
+    if (f.read((uint8_t*)hdr, sizeof(hdr)) == sizeof(hdr) && hdr[0] == kZoneMagic && hdr[1] == (uint32_t)kZoneDims &&
+        hdr[2] <= (uint32_t)kMaxZones) {
+        int n = 0;
+        for (uint32_t z = 0; z < hdr[2]; z++)
+            if (f.read((uint8_t*)&s_zones.zones[n], sizeof(Zone)) == sizeof(Zone)) n++;
+        s_zones.count = n;
+        s_zones.retrain();
+    }
+    f.close();
+}
+
+int zoneAdd(const char* name, uint16_t x, uint16_t y) {
+    zonesLock();
+    int idx = -1;
+    if (s_zones.count < kMaxZones) {
+        idx = s_zones.count++;
+        Zone& z = s_zones.zones[idx];
+        memset(&z, 0, sizeof(z));
+        strncpy(z.name, name, kZoneNameLen - 1);
+        z.x = x;
+        z.y = y;
+        zonesSave();
+    }
+    zonesUnlock();
+    return idx;
+}
+
+void zoneDelete(int idx) {
+    zonesLock();
+    if (idx >= 0 && idx < s_zones.count) {
+        for (int i = idx; i < s_zones.count - 1; i++) s_zones.zones[i] = s_zones.zones[i + 1];
+        s_zones.count--;
+        s_zones.retrain();
+        zonesSave();
+    }
+    zonesUnlock();
+}
+
+void zonesClear() {
+    zonesLock();
+    s_zones.count = 0;
+    zonesSave();
+    zonesUnlock();
+}
+
+bool zoneRecord(int idx) {
+    if (idx < 0 || idx >= s_zones.count) return false;
+    s_recCancel = false;
+    s_recStart = millis();
+    s_recLastSample = 0;
+    s_recN = 0;
+    s_recZone = idx;
+    return true;
+}
+
+void zoneRecordCancel() { s_recCancel = true; }
+
+// ---------------- serial ----------------
+static char s_label[16] = "";
+
+static void serialFeature(int l, const Bin& b, uint32_t now) {
+    if (S.csvMode == 0) return;
+    const LinkTracker& k = s_links[l];
+    Serial.printf("F,%u,%d,%.0f,%.0f,%.5f,%.3f", (unsigned)now, l, b.rssi, k.rate(), k.motion(), k.deviation());
+    for (int i = 0; i < kBands; i++) Serial.printf(",%.4f", b.band[i]);
+    for (int i = 0; i < kPdBands; i++) Serial.printf(",%.4f", b.pd[i]);
+    Serial.printf(",%s\n", s_label);
+}
+
+static void serialRaw(const RawCsi& r, uint32_t seq) {
+    // esp-csi / ESP32-CSI-Tool compatible CSI_DATA line (see NOTICE.md)
+    Serial.printf("CSI_DATA,%u,%02x:%02x:%02x:%02x:%02x:%02x,%d,%u,%u,%u,%u,0,0,0,0,0,0,%d,0,%u,%u,%u,0,0,%u,128,%u,\"[",
+                  (unsigned)seq, r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5], r.rssi, r.rate, r.sigMode,
+                  r.mcs, r.cwb, r.noise, r.channel, r.secondary, (unsigned)r.localTs, (unsigned)r.ms, r.fwi);
+    for (int i = 0; i < 128; i++) Serial.printf(i ? ",%d" : "%d", r.buf[i]);
+    Serial.print("]\"\n");
+}
+
+// ---------------- per-AP baseline profiles ----------------
+static const uint8_t* profileKeyMac() {
+    static uint8_t k[6];
+    for (int i = 0; i < 6; i++) k[i] = S.mode == MODE_STANDALONE ? s_helperMac[i] : s_apMac[i];
+    return k;
+}
+
+static void onCalibrated() {
+    BaselineSnap now[kNumLinks], saved[kNumLinks];
+    for (int l = 0; l < kNumLinks; l++) s_links[l].snapshot(now[l]);
+    const uint8_t* key = profileKeyMac();
+    s_apMoved = false;
+    if (profileLoad(key, saved, kNumLinks)) {
+        for (int l = 0; l < kNumLinks; l++) {
+            float d = s_links[l].profileDistance(saved[l]);
+            if (S.csvMode) Serial.printf("# profile distance link %d vs saved: %.2f\n", l, d);
+            if (d > 2.5f) s_apMoved = true;
+        }
+    }
+    profileSave(key, now, kNumLinks);
+}
+
+// ---------------- 10 Hz pipeline task ----------------
+static void pipelineTask(void*) {
+    RawCsi r;
+    uint32_t nextTick = millis() + 100;
+    uint32_t rawSeq = 0;
+    Bin pending[kNumLinks];
+    bool havePending[kNumLinks] = {};
+    for (;;) {
+        int32_t wait = (int32_t)(nextTick - millis());
+        if (wait < 0) wait = 0;
+        if (xQueueReceive(s_q, &r, pdMS_TO_TICKS(wait)) == pdTRUE) {
+            if (r.link < kNumLinks) {
+                s_fe[r.link].push(r.buf, r.len, r.fwi, r.rssi, r.ms);
+                if (r.link == LINK_ROUTER_CYD) s_lastApPktMs = r.ms;
+                if (S.csvMode == 2) serialRaw(r, rawSeq++);
+            }
+            continue;
+        }
+        uint32_t now = millis();
+        if ((int32_t)(now - nextTick) < 0) continue;
+        nextTick += 100;
+        if ((int32_t)(now - nextTick) > 500) nextTick = now + 100;  // fell behind: resync
+
+        if (s_rebaseline) {
+            s_rebaseline = false;
+            for (int l = 0; l < kNumLinks; l++) s_links[l].reset();
+            s_pe.begin(now, (uint32_t)S.baselineSec * 1000);
+        }
+        // local links
+        for (int l : {LINK_ROUTER_CYD, LINK_HELPER_CYD}) {
+            havePending[l] = s_fe[l].poll(now, pending[l]);
+        }
+        // helper's receive link arrives pre-binned over ESP-NOW
+        havePending[LINK_ROUTER_HELPER] = false;
+        HelperFeat h;
+        bool hn;
+        portENTER_CRITICAL(&s_hlpMux);
+        hn = s_hlpNew;
+        s_hlpNew = false;
+        h = s_hlp;
+        portEXIT_CRITICAL(&s_hlpMux);
+        if (hn && (h.flags & HF_HAVE_BIN) && h.binSeq != s_hlpLastBin) {
+            s_hlpLastBin = h.binSeq;
+            Bin& b = pending[LINK_ROUTER_HELPER];
+            b = Bin();
+            b.tMs = now;
+            b.count = h.count;
+            b.rssi = h.rssi;
+            for (int i = 0; i < kBands; i++) b.band[i] = dq16(h.band[i]);
+            for (int i = 0; i < kPdBands; i++) b.pd[i] = dq16(h.pd[i]);
+            for (int i = 0; i < kSubcarriers; i++) b.amp[i] = b.band[i / 4];  // waterfall: bands expanded
+            havePending[LINK_ROUTER_HELPER] = true;
+        }
+        // learn the AP BSSID from the helper if we don't know it yet
+        if (hn && !s_haveAp && S.mode != MODE_STANDALONE && !macIsZero(h.apBssid)) {
+            setVol(s_apMac, h.apBssid);
+            memcpy(S.apBssid, h.apBssid, 6);
+            s_haveAp = true;
+            settingsSave(S);
+        }
+        for (int l = 0; l < kNumLinks; l++) {
+            s_links[l].tick(havePending[l] ? &pending[l] : nullptr, now);
+            if (havePending[l]) {
+                memcpy(s_wave[l], pending[l].amp, sizeof(s_wave[l]));
+                s_waveSeq[l]++;
+                serialFeature(l, pending[l], now);
+            }
+        }
+        Thresholds th;
+        th.kMove = S.kMove;
+        th.kStill = S.kStill;
+        const PresenceOut& po = s_pe.update(s_links, th, now);
+        if (po.justCalibrated) onCalibrated();
+        s_driftWarn = po.drift > 2.5f;
+
+        s_motionHist[s_motionHead] = (uint8_t)po.motionLevel;
+        s_motionHead = (s_motionHead + 1) % (int)sizeof(s_motionHist);
+        if (s_motionN < (int)sizeof(s_motionHist)) s_motionN++;
+
+        // zones: classify once a second while someone is there
+        if (now - s_zoneMs >= 1000) {
+            s_zoneMs = now;
+            ZoneVec v;
+            makeZoneVec(s_links, v);
+            zonesLock();
+            if (po.state == Presence::Still || po.state == Presence::Moving) s_zr = classifyZone(s_zones, v);
+            else s_zr = ZoneResult();
+            // recording
+            int rz = s_recZone;
+            if (rz >= 0) {
+                if (s_recCancel || rz >= s_zones.count) {
+                    s_recZone = -1;
+                } else if (now - s_recStart >= kRecCountdownMs && v.mask) {
+                    Zone& Z = s_zones.zones[rz];
+                    if (s_recN == 0) Z.n = 0;
+                    Z.s[Z.n++] = v;
+                    s_recN++;
+                    if (Z.n >= kZoneSamples) {
+                        s_zones.retrain();
+                        zonesSave();
+                        s_recZone = -1;
+                        if (S.csvMode) Serial.printf("# zone '%s' recorded (%d samples)\n", Z.name, Z.n);
+                    }
+                }
+            }
+            zonesUnlock();
+            if (S.csvMode)
+                Serial.printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f\n", (unsigned)now, presenceName(po.state), po.motionLevel,
+                              po.bpmSmooth, s_zr.zone, s_zr.confidence, po.drift);
+        }
+
+        // snapshot for UI / web
+        Snapshot sn;
+        sn.state = po.state;
+        sn.motionLevel = po.motionLevel;
+        sn.calibPct = po.calibPercent;
+        for (int l = 0; l < kNumLinks; l++) {
+            sn.ratio[l] = po.ratio[l];
+            sn.devRatio[l] = po.devRatio[l];
+            sn.fresh[l] = s_links[l].fresh();
+            sn.rate[l] = l == LINK_ROUTER_HELPER ? (s_links[l].fresh() ? h.pktRate : 0) : s_links[l].rate();
+            sn.rssi[l] = s_links[l].rssi();
+        }
+        sn.bpm = po.bpmSmooth;
+        sn.breathSnr = po.breath.snr;
+        sn.breathLink = po.breathLink;
+        sn.drift = po.drift;
+        sn.driftWarn = s_driftWarn;
+        sn.apMovedSinceLast = s_apMoved;
+        sn.zone = s_zr.zone;
+        sn.zoneConf = s_zr.confidence;
+        sn.mode = S.mode;
+        sn.channel = radioChannel();
+        sn.joined = s_joined;
+        sn.softAp = s_softAp;
+        sn.helperSeen = s_hlpMs != 0 && now - s_hlpMs < 3000;
+        sn.helperAgeMs = s_hlpMs ? now - s_hlpMs : 0xffffffff;
+        sn.helperFlags = h.flags;
+        sn.hunting = s_hunting;
+        int rz = s_recZone;
+        sn.recording = rz >= 0;
+        sn.recZone = rz;
+        sn.recCountdown = rz >= 0 && now - s_recStart < kRecCountdownMs ? (int)((kRecCountdownMs - (now - s_recStart)) / 1000 + 1) : 0;
+        sn.recPct = rz >= 0 ? s_recN * 100 / kZoneSamples : 0;
+        sn.csiSeen = radioCsiSeen();
+        sn.csiDropped = radioCsiDropped();
+        sn.uptimeS = now / 1000;
+        portENTER_CRITICAL(&s_snapMux);
+        s_snap = sn;
+        portEXIT_CRITICAL(&s_snapMux);
+    }
+}
+
+void engineSnapshot(Snapshot& out) {
+    portENTER_CRITICAL(&s_snapMux);
+    out = s_snap;
+    portEXIT_CRITICAL(&s_snapMux);
+}
+
+uint32_t engineWaveRow(int link, float* out52) {
+    if (link < 0 || link >= kNumLinks) return 0;
+    portENTER_CRITICAL(&s_snapMux);  // short copy; a torn row is harmless anyway
+    memcpy(out52, s_wave[link], sizeof(s_wave[link]));
+    uint32_t q = s_waveSeq[link];
+    portEXIT_CRITICAL(&s_snapMux);
+    return q;
+}
+
+int engineMotionHistory(uint8_t* out, int max) {
+    int n = s_motionN < max ? s_motionN : max;
+    int start = (s_motionHead - n + (int)sizeof(s_motionHist)) % (int)sizeof(s_motionHist);
+    for (int i = 0; i < n; i++) out[i] = s_motionHist[(start + i) % (int)sizeof(s_motionHist)];
+    return n;
+}
+
+// ---------------- CYD -> helper config / CSI beacon ----------------
+static void cfgTask(void*) {
+    CydCfg c = {};
+    c.magic = kMagic;
+    c.type = MSG_CYD_CFG;
+    c.ver = kProtoVer;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        // STANDALONE: the CYD is a transmitter too (CYD->helper link), 50 Hz. Otherwise 1 Hz.
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(S.mode == MODE_STANDALONE ? 20 : 1000));
+        c.mode = S.mode;
+        c.channel = radioChannel();
+        memcpy(c.apBssid, S.apBssid, 6);
+        c.pingHz = S.pingHz;
+        c.cfgId = S.cfgId;
+        radioEspNowBroadcast(&c, sizeof(c));
+    }
+}
+
+// ---------------- helper hunt: find the helper's channel when nothing is heard ----------------
+static void huntTask(void*) {
+    uint8_t ch = 1;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(400));
+        uint32_t now = millis();
+        bool helperQuiet = s_hlpMs == 0 || now - s_hlpMs > 15000;
+        bool apQuiet = s_lastApPktMs == 0 || now - s_lastApPktMs > 15000;
+        if (s_joined || S.mode == MODE_STANDALONE || !helperQuiet || !apQuiet || now < 20000) {
+            if (s_hunting) {
+                s_hunting = false;
+                if (s_hlpMs && now - s_hlpMs < 1000) {  // found it: keep this channel
+                    S.channel = radioChannel();
+                    settingsSave(S);
+                } else {
+                    radioSetChannel(S.channel);
+                }
+            }
+            continue;
+        }
+        s_hunting = true;
+        ch = ch % 13 + 1;
+        radioSetChannel(ch);
+    }
+}
+
+// ---------------- bring-up ----------------
+static void radioUp() {
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+    const char* ssid = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_SSID : S.mode == MODE_ROUTER ? CFG_WIFI_SSID : "";
+    const char* pass = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_PASS : CFG_WIFI_PASS;
+    WiFi.mode(WIFI_AP_STA);
+    if (ssid && *ssid) {
+        Serial.printf("[cyd] joining AP (%s mode) for the dashboard%s...\n", modeName(S.mode),
+                      S.mode == MODE_HOTSPOT ? " and hotspot pings" : "");
+        WiFi.begin(ssid, pass);
+        uint32_t t0 = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(100);
+        s_joined = WiFi.status() == WL_CONNECTED;
+    }
+    if (s_joined) {
+        WiFi.mode(WIFI_STA);
+        S.channel = WiFi.channel();
+        if (macIsZero(S.apBssid)) memcpy(S.apBssid, WiFi.BSSID(), 6);
+        if (S.mode == MODE_HOTSPOT) radioPingStart((uint32_t)WiFi.gatewayIP(), S.pingHz < 50 ? 50 : S.pingHz);
+    } else {
+        // dashboard soft-AP on the sensing channel (beacons only add another quiet transmitter)
+        uint8_t m[6];
+        esp_read_mac(m, ESP_MAC_WIFI_STA);
+        char apName[20];
+        snprintf(apName, sizeof(apName), "CYD-CSI-%02X%02X", m[4], m[5]);
+        uint8_t ch = S.channel >= 1 && S.channel <= 13 ? S.channel : 6;
+        s_softAp = WiFi.softAP(apName, CFG_STANDALONE_AP_PASS, ch, 0, 2);
+        radioSetChannel(ch);
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    if (!macIsZero(S.apBssid) && S.mode != MODE_STANDALONE) { setVol(s_apMac, S.apBssid); s_haveAp = true; }
+    if (!macIsZero(S.helperMac)) { setVol(s_helperMac, S.helperMac); s_haveHelper = true; }
+    MDNS.begin("cyd-csi");
+    MDNS.addService("http", "tcp", 80);
+}
+
+void engineBegin() {
+    settingsLoad(S);
+    s_links = new LinkTracker[kNumLinks];
+    s_zoneMux = xSemaphoreCreateMutex();
+    if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
+    zonesLoad();
+    radioUp();
+    s_q = xQueueCreate(48, sizeof(RawCsi));
+    radioCsiStart(s_q, linkFilter);
+    radioPromiscuous(true);
+    if (!radioEspNowStart(onEspNow)) Serial.println("[cyd] ESP-NOW init failed");
+    s_pe.begin(millis(), (uint32_t)S.baselineSec * 1000);
+    xTaskCreatePinnedToCore(pipelineTask, "pipe", 8192, nullptr, 5, nullptr, 1);
+    xTaskCreatePinnedToCore(cfgTask, "cfg", 3072, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(huntTask, "hunt", 2048, nullptr, 2, nullptr, 1);
+}
+
+void settingsApplyLive() {
+    // remember the helper we found so the next boot filters it from the first packet
+    if (s_haveHelper) for (int i = 0; i < 6; i++) S.helperMac[i] = s_helperMac[i];
+    settingsSave(S);
+}
+
+void settingsApplyRestart() {
+    S.cfgId++;
+    if (s_haveHelper) for (int i = 0; i < 6; i++) S.helperMac[i] = s_helperMac[i];
+    settingsSave(S);
+    // let the helper hear the new settings a few times before we reboot
+    CydCfg c = {};
+    c.magic = kMagic;
+    c.type = MSG_CYD_CFG;
+    c.ver = kProtoVer;
+    c.mode = S.mode;
+    c.channel = S.channel;
+    memcpy(c.apBssid, S.apBssid, 6);
+    c.pingHz = S.pingHz;
+    c.cfgId = S.cfgId;
+    for (int i = 0; i < 20; i++) { radioEspNowBroadcast(&c, sizeof(c)); delay(50); }
+    ESP.restart();
+}
+
+void engineRebaseline() { s_rebaseline = true; }
+
+bool engineHasIp(char* out, int n) {
+    if (s_joined) { snprintf(out, n, "%s", WiFi.localIP().toString().c_str()); return true; }
+    if (s_softAp) { snprintf(out, n, "%s", WiFi.softAPIP().toString().c_str()); return true; }
+    return false;
+}
+
+int engineScanAps(ApSeen* out, int max) { return radioBeaconScan(out, max); }
+
+// serial commands for offline work (label rows, change CSV mode)
+void engineSerialCommand(const char* line) {
+    int v;
+    if (sscanf(line, "csv %d", &v) == 1 && v >= 0 && v <= 2) { S.csvMode = v; settingsSave(S); }
+    else if (!strncmp(line, "label ", 6)) { strncpy(s_label, line + 6, sizeof(s_label) - 1); s_label[sizeof(s_label) - 1] = 0; }
+    else if (!strcmp(line, "label")) s_label[0] = 0;
+    else if (!strcmp(line, "rebaseline")) engineRebaseline();
+    else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; S.channel = v == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : S.channel; settingsApplyRestart(); }
+    else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsApplyRestart(); }
+    else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); zonesClear(); ESP.restart(); }
+    else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2 | chan <1-13> | factory");
+}
+
+}  // namespace app

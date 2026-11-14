@@ -17,6 +17,7 @@ constexpr int kMotionWin = 20;      // 2 s moving variance
 constexpr int kProfileWin = 30;     // 3 s static-profile window
 constexpr int kZoneWin = 10;        // 1 s zone feature window
 constexpr int kZoneDims = kNumLinks * kLinkDims;
+constexpr int kFullWin = 32;        // ticks of full 26-dim history kept (>= motion/profile/zone windows)
 
 enum class Presence : uint8_t { Calibrating, Empty, Still, Moving };
 const char* presenceName(Presence p);
@@ -57,16 +58,18 @@ public:
     // how far the adaptive baseline has wandered since calibration (RMS z)
     float drift() const;
 
-    // series access (oldest -> newest), dim 0..25 (13 amp bands then 13 pd bands)
+    // series access (oldest -> newest). series(): amplitude bands only (dim < kBands), n <= kHist.
+    // windowMean(): all 26 dims (13 amp bands then 13 pd bands), n <= kFullWin.
     int filled() const { return filled_; }
     int gapsInHistory() const { return gaps_; }
     void series(int dim, int n, float* out) const;
     void windowMean(int n, float* out26) const;   // mean of last n ticks per dim
 
 private:
-    float hist_[kHist][kLinkDims];
+    float amp_[kHist][kBands];        // long history, amplitude bands (breathing)
+    float full_[kFullWin][kLinkDims]; // short history, all dims (motion, profile, zones)
     bool real_[kHist];
-    int head_ = 0, filled_ = 0, gaps_ = 0;
+    int head_ = 0, fhead_ = 0, filled_ = 0, gaps_ = 0;
     uint32_t lastRealMs_ = 0;
     bool fresh_ = false;
     float rate_ = 0, rssi_ = -100;
@@ -77,7 +80,7 @@ private:
     Welford bm_, bp_[kLinkDims];
     float bmMean_ = 0, bmStd_ = 0;
     float bpMean_[kLinkDims] = {}, bpStd_[kLinkDims] = {}, calMean_[kLinkDims] = {};
-    const float* at(int ago) const { return hist_[(head_ - 1 - ago + kHist) % kHist]; }
+    const float* at(int ago) const { return full_[(fhead_ - 1 - ago + kFullWin) % kFullWin]; }
 };
 
 struct Thresholds {
@@ -119,8 +122,10 @@ constexpr int kZoneSamples = 20;   // one 1 s window per second for ~20 s
 constexpr int kZoneNameLen = 12;
 
 struct ZoneVec {
-    float v[kZoneDims];
-    uint8_t mask;  // bit per link present
+    int16_t q[kZoneDims];  // value x 10000 (bands ~1, phase diffs within +-pi)
+    uint8_t mask;          // bit per link present
+    float v(int d) const { return q[d] * 1e-4f; }
+    void set(int d, float x) { float s = x * 1e4f; q[d] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s); }
 };
 
 struct Zone {

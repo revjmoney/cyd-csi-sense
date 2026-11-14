@@ -41,14 +41,16 @@ void LinkTracker::tick(const Bin* bin, uint32_t nowMs) {
     } else {
         rate_ *= 0.9f;
         if (filled_ == 0) { fresh_ = false; return; }
-        memcpy(row, at(0), sizeof(row));  // hold
+        memcpy(row, at(0), sizeof(row));  // hold the last value
     }
     fresh_ = (uint32_t)(nowMs - lastRealMs_) < 1500;
     if (filled_ == kHist && !real_[head_]) gaps_--;  // slot being overwritten was a gap
-    memcpy(hist_[head_], row, sizeof(row));
+    memcpy(amp_[head_], row, sizeof(float) * kBands);
+    memcpy(full_[fhead_], row, sizeof(row));
     real_[head_] = real;
     if (!real) gaps_++;
     head_ = (head_ + 1) % kHist;
+    fhead_ = (fhead_ + 1) % kFullWin;
     if (filled_ < kHist) filled_++;
 
     // moving std over 2 s, amplitude bands + half-weighted phase-difference bands
@@ -147,11 +149,14 @@ void LinkTracker::adapt(float alpha) {
 }
 
 void LinkTracker::series(int dim, int n, float* out) const {
-    for (int i = 0; i < n; i++) out[i] = at(n - 1 - i)[dim];
+    if (dim < 0 || dim >= kBands) return;
+    if (n > kHist) n = kHist;
+    for (int i = 0; i < n; i++) out[i] = amp_[(head_ - n + i + 2 * kHist) % kHist][dim];
 }
 
 void LinkTracker::windowMean(int n, float* out) const {
     if (n > filled_) n = filled_;
+    if (n > kFullWin) n = kFullWin;
     for (int d = 0; d < kLinkDims; d++) out[d] = 0;
     if (n <= 0) return;
     for (int i = 0; i < n; i++) {
@@ -255,7 +260,7 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
                 if (k.rate() > bestRate) { bestRate = k.rate(); best = l; }
             }
             if (best >= 0) {
-                static float s[kBands * kHist];
+                static float* s = new float[kBands * kHist];
                 for (int b = 0; b < kBands; b++) links[best].series(b, kHist, s + b * kHist);
                 BreathResult r = estimateBreathing(s, kBands, kHist, kTickHz);
                 out_.breathLink = best;
@@ -275,13 +280,12 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
 void makeZoneVec(const LinkTracker* links, ZoneVec& out) {
     out.mask = 0;
     for (int l = 0; l < kNumLinks; l++) {
-        float* v = out.v + l * kLinkDims;
+        float v[kLinkDims] = {};
         if (links[l].fresh() && links[l].filled() >= kZoneWin) {
             links[l].windowMean(kZoneWin, v);
             out.mask |= 1 << l;
-        } else {
-            memset(v, 0, sizeof(float) * kLinkDims);
         }
+        for (int d = 0; d < kLinkDims; d++) out.set(l * kLinkDims + d, v[d]);
     }
 }
 
@@ -291,14 +295,15 @@ int ZoneModel::find(const char* name) const {
     return -1;
 }
 
-static float zdist(const ZoneModel& m, const ZoneVec& a, const float* b, uint8_t bmask, int* usedDims) {
+template <typename B>
+static float zdist(const ZoneModel& m, const ZoneVec& a, const B& bval, uint8_t bmask, int* usedDims) {
     uint8_t mask = a.mask & bmask;
     float acc = 0;
     int n = 0;
     for (int l = 0; l < kNumLinks; l++) {
         if (!(mask & (1 << l))) continue;
         for (int d = l * kLinkDims; d < (l + 1) * kLinkDims; d++) {
-            float z = (a.v[d] - b[d]) / m.scale[d];
+            float z = (a.v(d) - bval(d)) / m.scale[d];
             acc += z * z;
             n++;
         }
@@ -317,11 +322,11 @@ void ZoneModel::retrain() {
             double m = 0;
             int k = 0;
             for (int i = 0; i < Z.n; i++)
-                if (Z.s[i].mask & (1 << (d / kLinkDims))) { m += Z.s[i].v[d]; k++; }
+                if (Z.s[i].mask & (1 << (d / kLinkDims))) { m += Z.s[i].v(d); k++; }
             if (k < 2) continue;
             m /= k;
             for (int i = 0; i < Z.n; i++)
-                if (Z.s[i].mask & (1 << (d / kLinkDims))) { double e = Z.s[i].v[d] - m; ss += e * e; }
+                if (Z.s[i].mask & (1 << (d / kLinkDims))) { double e = Z.s[i].v(d) - m; ss += e * e; }
             n += k - 1;
         }
         float sd = n > 0 ? (float)sqrt(ss / n) : 0.05f;
@@ -334,14 +339,15 @@ void ZoneModel::retrain() {
             double m = 0;
             int k = 0;
             for (int i = 0; i < Z.n; i++)
-                if (Z.s[i].mask & (1 << (d / kLinkDims))) { m += Z.s[i].v[d]; k++; }
+                if (Z.s[i].mask & (1 << (d / kLinkDims))) { m += Z.s[i].v(d); k++; }
             centroid[z][d] = k ? (float)(m / k) : 0;
         }
         for (int i = 0; i < Z.n; i++) all |= Z.s[i].mask;
         float acc = 0;
         int k = 0;
         for (int i = 0; i < Z.n; i++) {
-            float dd = zdist(*this, Z.s[i], centroid[z], all, nullptr);
+            const float* c = centroid[z];
+            float dd = zdist(*this, Z.s[i], [c](int d) { return c[d]; }, all, nullptr);
             if (dd < 1e8f) { acc += dd; k++; }
         }
         spread[z] = k ? acc / k : 1.0f;
@@ -360,7 +366,8 @@ ZoneResult classifyZone(const ZoneModel& m, const ZoneVec& now, float rejectFact
         const Zone& Z = m.zones[z];
         for (int i = 0; i < Z.n; i++) {
             int used = 0;
-            float d = zdist(m, now, Z.s[i].v, Z.s[i].mask, &used);
+            const ZoneVec& sv = Z.s[i];
+            float d = zdist(m, now, [&sv](int dd) { return sv.v(dd); }, sv.mask, &used);
             if (used == 0) continue;
             for (int j = 0; j < K; j++) {
                 if (d < bd[j]) {

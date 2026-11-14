@@ -125,7 +125,7 @@ static void testZones() {
         Z.n = kZoneSamples;
         for (int i = 0; i < Z.n; i++) {
             Z.s[i].mask = 7;
-            for (int d = 0; d < kZoneDims; d++) Z.s[i].v[d] = 1.0f + 0.1f * z * ((d * 7 + z) % 5 - 2) + 0.02f * (frand() - 0.5f);
+            for (int d = 0; d < kZoneDims; d++) Z.s[i].set(d, 1.0f + 0.1f * z * ((d * 7 + z) % 5 - 2) + 0.02f * (frand() - 0.5f));
         }
     }
     m.retrain();
@@ -134,7 +134,7 @@ static void testZones() {
         int z = trial % 3;
         ZoneVec v;
         v.mask = trial % 2 ? 7 : 5;  // also with one link missing
-        for (int d = 0; d < kZoneDims; d++) v.v[d] = 1.0f + 0.1f * z * ((d * 7 + z) % 5 - 2) + 0.02f * (frand() - 0.5f);
+        for (int d = 0; d < kZoneDims; d++) v.set(d, 1.0f + 0.1f * z * ((d * 7 + z) % 5 - 2) + 0.02f * (frand() - 0.5f));
         ZoneResult r = classifyZone(m, v);
         ok += r.zone == z;
     }
@@ -142,7 +142,7 @@ static void testZones() {
     CHECK(ok >= 28);
     ZoneVec far;
     far.mask = 7;
-    for (int d = 0; d < kZoneDims; d++) far.v[d] = 5.0f;
+    for (int d = 0; d < kZoneDims; d++) far.set(d, 3.0f);
     CHECK(classifyZone(m, far).zone == -1);
 }
 

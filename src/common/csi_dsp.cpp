@@ -149,9 +149,8 @@ void fft(float* re, float* im, int n) {
 BreathResult estimateBreathing(const float* series, int nSeries, int n, float fs,
                                float fLo, float fHi, float minSnr) {
     BreathResult r;
-    if (n < 64 || (n & (n - 1)) != 0 || nSeries <= 0) return r;
-    static float re[1024], im[1024], pw[513];
-    if (n > 1024) return r;
+    if (n < 64 || (n & (n - 1)) != 0 || nSeries <= 0 || n > 256) return r;
+    static float re[256], im[256], pw[129];
     memset(pw, 0, sizeof(float) * (n / 2 + 1));
     // linear detrend helpers (x = 0..n-1)
     float xm = (n - 1) * 0.5f, sxx = 0;
