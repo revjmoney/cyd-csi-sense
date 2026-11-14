@@ -66,6 +66,22 @@ Details and the bugs found on the way are in [docs/devlog](docs/devlog/).
   transmitter and second receiver.
 - USB power for both (a phone charger is fine). No wiring between them: they talk over ESP-NOW.
 
+### Bill of materials
+
+| qty | part | for | notes |
+|---|---|---|---|
+| 1 | ESP32-2432S028R "Cheap Yellow Display" (CYD) | receiver, screen, base station | ILI9341 or ST7789 version both work |
+| 1 | ESP32 dev board (ESP32-WROOM-32 DevKit, 30/38-pin) | helper | any plain ESP32; not S2/S3/C3 (different CSI API, untested) |
+| 1 | screw-terminal breakout for the dev board | helper | optional, makes mounting easy |
+| 2 | USB cable + 5 V USB charger or power bank | power | a 1 A phone charger is plenty |
+| – | double-sided tape / screws | rigid mounting at chest height | a board that wobbles reads as motion |
+| | **PERIMETER MODE, per node** | | |
+| 1 | ESP32 dev board; for range: **ESP32-WROOM-32U / -DA** with an external antenna | node | any count, 3+ to make a ring |
+| 1 | 2.4 GHz dipole (2–5 dBi) + u.FL-to-SMA pigtail | node range | only for the -32U boards; 30–100 m+ in the open |
+| 1 | USB power bank, or 18650 cell + holder + TP4056-type charger/protection board | battery | about a day per 3000 mAh (not measured) |
+| 2 | 100 kΩ resistors | battery voltage divider into GPIO35 | optional, enables the voltage readout |
+| 1 | small weatherproof box | outdoor nodes | keep metal away from the antenna |
+
 ### Wiring
 
 Nothing to wire beyond USB power. Optional: an LED on the helper's GPIO 2 (most dev boards already have one)
@@ -157,11 +173,11 @@ follows). Power the nodes, wait ~25 s for each link to calibrate (keep the area 
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.2.0:
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.2.0 with the device theme:
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 21.0 % (68,792 B) | 54.5 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| cyd | 21.1 % (69,016 B) | 54.6 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
 | helper | 14.1 % (46,364 B) | 60.4 % |
 | node | 14.0 % (46,020 B) | 60.0 % |
 
@@ -190,6 +206,26 @@ simulators (`sim_log`, `sim_perimeter`).
 - **Field / CONTACT use:** put the helper a few metres away, out in the direction you're watching (a doorway, a
   path, the far side of a camp). The CYD-helper link line is the most sensitive "tripwire", so aim it across
   where someone would walk in.
+
+## Device theme
+
+The CYD and the dashboard use Jason's device theme: **pure black** background, **orange (#FF8C00) frames**, **light
+grey (#C8C8C8) text**, **red (#FF2020)** for alerts, highlights and lock state. Signal plots (waterfall, meters,
+links, motion trace) use an **orange-to-red ramp that stays grey when quiet**. The waterfall greys show the steady
+amplitude, and orange to red marks subcarriers moving away from their own running mean. Animations: a scanline sweep at
+boot and on the about screen, a reticle that closes in and **locks** on a contact (ACQUIRING, then a blinking
+LOCK), the blinking red CONTACT bar, scrolling tapes under the meters, and marching dots on hot links. The UI is
+capped at **25 fps** and runs at the lowest task priority, below the CSI pipeline. (Marketing images in
+`docs/media/*-sim-*` and diagrams keep the BRAND.md style.)
+
+| | | |
+|---|---|---|
+| ![boot](docs/media/cyd-splash-render.png) | ![scan](docs/media/cyd-boot-scan-render.png) | ![wave](docs/media/cyd-wave-render.png) |
+| ![motion](docs/media/cyd-motion-render.png) | ![contact](docs/media/cyd-contact-render.png) | ![zones](docs/media/cyd-zones-render.png) |
+| ![setup](docs/media/cyd-setup-render.png) | ![hud](docs/media/cyd-hud-classic-render.png) | ![perimeter](docs/media/cyd-hud-perimeter-render.png) |
+
+*All layout RENDERS with DEMO values (the perimeter HUD shows the SIMULATED ring), not photos. Animations are shown
+as one frame.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
 
 ## Using it
 
@@ -220,7 +256,7 @@ simulators (`sim_log`, `sim_perimeter`).
   *Layout render with demo values, not a photo.*
 - **ZONES:** **+ZONE**, pick a name, then tap where it is on the map. Select it, then **REC**, go stand or sit
   there: 3 s countdown, then about 20 s of fingerprints. Repeat for each zone (2 or more). The current zone
-  lights up green on the map, and only while someone is present.
+  lights up red on the map (with a pulsing target), and only while someone is present.
 - **SETUP:** mode, channel, `k MOVE` and `k STILL` sensitivity (lower = more sensitive), **SCAN** to pick your
   AP from heard beacons, REBASELINE, CSV mode, ABOUT. Mode and channel changes need **APPLY** (both boards
   reboot).

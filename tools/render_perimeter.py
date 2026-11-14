@@ -137,8 +137,8 @@ def sim_map(nodes, T, L, S, m):
 
 
 # ---------- CYD HUD mock (same layout as ui.cpp drawHud) ----------
-HP = [(8, 8, 8), (34, 34, 34), (70, 70, 70), (120, 120, 120), (190, 190, 190), (240, 240, 230), (110, 60, 0), (255, 184, 0),
-      (255, 130, 0), (255, 80, 20), (255, 40, 30), (110, 10, 8), (170, 20, 15), (160, 110, 0), (60, 30, 0), (50, 6, 4)]
+HP = [(0, 0, 0), (30, 30, 30), (70, 70, 70), (120, 120, 120), (200, 200, 200), (240, 240, 240), (120, 66, 0), (255, 140, 0),
+      (255, 140, 0), (255, 90, 16), (255, 32, 32), (110, 8, 8), (170, 16, 16), (150, 82, 0), (55, 30, 0), (45, 4, 4)]
 
 
 def lcol(s):
@@ -148,17 +148,11 @@ def lcol(s):
 def hud(nodes, links, contact, trail, title, mode_line, info, name, label, perimeter=True):
     S = M.S
     im, d = M.canvas()
-    tabs = ["HUD", "WAVE", "MOTION", "ZONES", "SETUP"]
-    for i, t in enumerate(tabs):
-        on = i == 0
-        d.rectangle([i * 64 * S, 0, (i * 64 + 63) * S - 1, 24 * S - 1], fill=M.AMBER if on else (28, 28, 28))
-        M.text(d, (i * 64 + 32, 12), t, (8, 8, 8) if on else M.AMBER, M.font(M.SANS, 8.5), "mm")
+    M.tabs(d, 0)
     if contact:
-        d.rectangle([0, 24 * S, 320 * S - 1, 40 * S - 1], fill=(255, 50, 40))
-        M.text(d, (4, 28), mode_line[0], M.WHITE, M.font(M.MONO, 6.5))
-        M.text(d, (316, 28), mode_line[1], M.WHITE, M.font(M.MONO, 6.5), "ra")
+        M.status(d, "", contact=mode_line)
     else:
-        M.text(d, (4, 28), mode_line[0], (110, 110, 110), M.font(M.MONO, 6.5))
+        M.status(d, mode_line[0])
     ox, oy = 0, 40
 
     def hx(x):
@@ -217,27 +211,29 @@ def hud(nodes, links, contact, trail, title, mode_line, info, name, label, perim
                 d.line([((x + sx * b) * S, (y + sy * b) * S), ((x + sx * (b - cc)) * S, (y + sy * b) * S)], fill=HP[10], width=S)
                 d.line([((x + sx * b) * S, (y + sy * b) * S), ((x + sx * b) * S, (y + sy * (b - cc)) * S)], fill=HP[10], width=S)
         d.ellipse([(x - 2) * S, (y - 2) * S, (x + 2) * S, (y + 2) * S], fill=HP[10])
-        M.text(d, (x, y - b - 3), "CONTACT est.", HP[10], M.font(M.MONO, 5.5), "mb")
+        M.text(d, (x, y - b - 3), "LOCK  est.", HP[10], M.font(M.MONO, 5.5), "mb")
     # side panel
     px = 204
-    M.text(d, (px, 42), title, M.AMBER, M.font(M.SANS, 9))
-    M.text(d, (px, 60), info[0], (140, 140, 140), M.font(M.MONO, 5.6))
-    M.text(d, (px, 71), info[1], (255, 130, 0), M.font(M.MONO, 5.6))
+    M.text(d, (px, 42), title, M.ORANGE, M.font(M.SANS, 9))
+    M.text(d, (px, 60), info[0], M.GREY, M.font(M.MONO, 5.6))
+    M.text(d, (px, 71), info[1], M.ORANGE, M.font(M.MONO, 5.6))
     y = 98
     if contact:
-        d.rectangle([px * S, y * S, (px + 114) * S, (y + 44) * S], fill=(255, 50, 40))
+        d.rectangle([px * S, y * S, (px + 114) * S, (y + 44) * S], fill=M.RED)
         M.text(d, (px + 57, y + 3), "CONTACT", M.WHITE, M.font(M.SANS, 9), "ma")
         M.text(d, (px + 57, y + 21), info[2], M.WHITE, M.font(M.MONO, 5.6), "ma")
         M.text(d, (px + 57, y + 32), info[3], M.WHITE, M.font(M.MONO, 5.6), "ma")
-    M.text(d, (px, y + 50), "link lines only:", (140, 140, 140), M.font(M.MONO, 5.6))
-    M.text(d, (px, y + 60), "no range/bearing", (140, 140, 140), M.font(M.MONO, 5.6))
+    else:
+        d.rectangle([px * S, y * S, (px + 114) * S, (y + 44) * S], outline=M.GREY, width=S)
+        M.text(d, (px + 57, y + 14), "CLEAR", M.GREY, M.font(M.SANS, 9), "ma")
+    M.tape(d, px + 2, y + 47, 110)
+    M.text(d, (px, y + 56), "link lines only:", M.GREY, M.font(M.MONO, 5.6))
+    M.text(d, (px, y + 66), "no range/bearing", M.GREY, M.font(M.MONO, 5.6))
     if perimeter:
-        M.text(d, (px, y + 72), info[4], (140, 140, 140), M.font(M.MONO, 5.6))
-        for (bx, bw, lb, col) in ((px, 56, "PLACE", M.AMBER), (px + 60, 54, "RING", (140, 140, 140))):
-            d.rounded_rectangle([bx * S, 184 * S, (bx + bw) * S, 208 * S], radius=4 * S, fill=(28, 28, 28), outline=col, width=S)
-            M.text(d, (bx + bw / 2, 196), lb, col, M.font(M.SANS, 7.5), "mm")
-    d.rounded_rectangle([px * S, 212 * S, (px + 114) * S, 236 * S], radius=4 * S, fill=(28, 28, 28), outline=M.AMBER, width=S)
-    M.text(d, (px + 57, 224), "REBASELINE", M.AMBER, M.font(M.SANS, 7.5), "mm")
+        M.text(d, (px, y + 77), info[4], M.GREY, M.font(M.MONO, 5.6))
+        M.button(d, px, 184, 56, 24, "PLACE")
+        M.button(d, px + 60, 184, 54, 24, "RING", M.GREY)
+    M.button(d, px, 212, 114, 24, "REBASELINE")
     M.frame(im, label, name)
 
 
@@ -256,7 +252,7 @@ def perimeter_hud(nodes, T, L, m):
     hot = sum(1 for _, _, s in links if s > 1)
     trend = {1: "est. -> BASE", -1: "est. AWAY", 0: "est. on links"}[m["trend"]]
     hud(ns, links, tomap(m["ex"], m["ey"]), tr, "PERIMETER", ("CONTACT  est. on link map", f"{hot} links  x{m['s']:.1f}"),
-        [f"units {len(ns)}/{len(ns)} links {len(links)}", f"hot links {hot}", trend, f"x{m['s']:.1f} thr", "id 4011 (sim ids)"],
+        [f"units {len(ns)}/{len(ns)} links {len(links)}", f"hot links {hot}", trend, f"LOCK x{m['s']:.1f}", "id 4011 (sim ids)"],
         "cyd-hud-perimeter-render.png",
         f"CYD-CSI-SENSE · HUD tab, PERIMETER · RENDER of the SIMULATED ring at t={m['t']:.0f} s, not a photo")
 
@@ -266,7 +262,7 @@ def classic_hud():
     links = [(0, 1, 0.6), (0, 2, 1.6), (2, 1, 2.6)]
     tr = [(640, 640), (650, 660), (660, 690), (665, 720), (660, 745), (650, 760)]
     hud(ns, links, tr[-1], tr, "ROUTER", ("CONTACT  sig CLOSING ^", "HLP>CYD x2.6"),
-        ["units 3/3 links 3", "hot links 2", "sig CLOSING", "x2.6 thr", ""], "cyd-hud-classic-render.png",
+        ["units 3/3 links 3", "hot links 2", "sig CLOSING", "LOCK x2.6", ""], "cyd-hud-classic-render.png",
         "CYD-CSI-SENSE · HUD tab, ROUTER mode · layout RENDER with DEMO values, not a photo", perimeter=False)
 
 

@@ -2,8 +2,10 @@
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
 //
-// Touch UI, 320x240 landscape. JMSCNC palette: black, amber/orange #FFB800, neutral greys and
-// red for alerts; green #7FFFB0 only for raw signal traces (brand style).
+// Touch UI, 320x240 landscape. Device theme (Jason's spec, overrides BRAND.md's green plots on the
+// device): pure black #000000, orange frames #FF8C00, light grey text #C8C8C8, red #FF2020 for
+// alerts / highlights / lock. Signals use an orange -> red ramp, grey when quiet.
+// The UI is capped at 25 fps and runs at the lowest priority, so CSI processing never starves.
 #include "ui.h"
 
 #include <Arduino.h>
@@ -20,10 +22,16 @@ namespace ui {
 
 // ---------- palette ----------
 static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
-static constexpr uint16_t BG = rgb(8, 8, 8), PANEL = rgb(28, 28, 28), AMBER = rgb(255, 184, 0), GOLD = rgb(242, 181, 46),
-                          GREEN = rgb(127, 255, 176), DIM = rgb(110, 110, 110), GREY = rgb(140, 140, 140),
-                          ORANGE = rgb(255, 130, 0), RED = rgb(255, 50, 40), DKRED = rgb(130, 18, 12), WHITE = rgb(235, 235, 225),
-                          BLUE = rgb(80, 160, 255);
+static constexpr uint16_t BG = 0x0000, PANEL = rgb(20, 20, 20), ORANGE = rgb(255, 140, 0), DORANGE = rgb(120, 66, 0),
+                          TEXT = rgb(200, 200, 200), DIM = rgb(100, 100, 100), GREY = rgb(150, 150, 150),
+                          RED = rgb(255, 32, 32), DKRED = rgb(110, 8, 8), WHITE = rgb(240, 240, 240);
+// frames / titles / buttons are orange; the old names map onto the new palette
+static constexpr uint16_t AMBER = ORANGE, GOLD = ORANGE;
+static constexpr int kFrameMs = 40;  // 25 fps cap for every screen
+// signal ramp: grey (quiet) -> dark orange -> orange -> orange-red -> red; r = value / threshold
+static uint16_t ramp(float r) {
+    return r < 0.5f ? DIM : r < 1.0f ? DORANGE : r < 2.0f ? ORANGE : r < 4.0f ? rgb(255, 90, 16) : RED;
+}
 
 enum Screen { SCR_HUD, SCR_WAVE, SCR_MOTION, SCR_ZONES, SCR_SETUP, SCR_COUNT };
 static const char* kTabs[SCR_COUNT] = {"HUD", "WAVE", "MOTION", "ZONES", "SETUP"};
@@ -61,9 +69,9 @@ static void wordmark(int x, int y, float size) {
 }
 
 static void button(int x, int y, int w, int h, const char* label, uint16_t fg = AMBER, bool on = false) {
-    tft.fillRoundRect(x, y, w, h, 4, on ? fg : PANEL);
-    tft.drawRoundRect(x, y, w, h, 4, fg);
-    tft.setTextColor(on ? BG : fg);
+    tft.fillRoundRect(x, y, w, h, 3, on ? fg : BG);
+    tft.drawRoundRect(x, y, w, h, 3, fg);
+    tft.setTextColor(on ? BG : (fg == ORANGE ? TEXT : fg));
     tft.setTextDatum(textdatum_t::middle_center);
     tft.setFont(&fonts::Font2);
     tft.drawString(label, x + w / 2, y + h / 2 + 1);
@@ -75,8 +83,9 @@ static void tabs() {
     int w = 320 / SCR_COUNT;
     for (int i = 0; i < SCR_COUNT; i++) {
         bool on = i == s_scr;
-        tft.fillRect(i * w, 0, w - 1, kTabH, on ? AMBER : PANEL);
-        tft.setTextColor(on ? BG : AMBER);
+        tft.fillRect(i * w, 0, w - 1, kTabH, on ? ORANGE : BG);
+        if (!on) tft.drawRect(i * w, 0, w - 1, kTabH, DORANGE);
+        tft.setTextColor(on ? BG : TEXT);
         tft.setTextDatum(textdatum_t::middle_center);
         tft.setFont(&fonts::Font2);
         tft.drawString(kTabs[i], i * w + w / 2, kTabH / 2 + 1);
@@ -85,10 +94,10 @@ static void tabs() {
 
 static uint16_t stateColor(Presence p) {
     switch (p) {
-        case Presence::Moving: return AMBER;
-        case Presence::Still: return GREEN;
+        case Presence::Moving: return ORANGE;
+        case Presence::Still: return TEXT;
         case Presence::Empty: return DIM;
-        default: return BLUE;
+        default: return ORANGE;
     }
 }
 
@@ -130,27 +139,39 @@ static void statusLine(const app::Snapshot& s) {
 }
 
 // ---------- WAVE ----------
-// 16-entry palette (4-bit sprite keeps the waterfall at ~25 KB): dark -> green -> amber
+// 16-entry palette (4-bit sprite keeps the waterfall at ~25 KB):
+//   0..5  black -> grey: amplitude while the subcarrier is steady (quiet = grey)
+//   6..15 orange -> red: how far it moved from its own running mean (disturbance)
+static float s_wfMean[kSubcarriers];
+static bool s_wfMeanOk = false;
 static void heatPalette() {
-    for (int i = 0; i < 16; i++) {
-        float t = i / 15.0f;
-        uint8_t r, g, b;
-        if (t < 0.5f) { float u = t * 2; r = 0; g = (uint8_t)(255 * u); b = (uint8_t)(80 * (1 - u)); }
-        else { float u = (t - 0.5f) * 2; r = (uint8_t)(255 * u); g = (uint8_t)(255 - 71 * u); b = 0; }
-        s_wf.setPaletteColor(i, r, g, b);
+    for (int i = 0; i < 6; i++) { uint8_t g = (uint8_t)(i * 30); s_wf.setPaletteColor(i, g, g, g); }
+    for (int i = 6; i < 16; i++) {
+        float u = (i - 6) / 9.0f;
+        s_wf.setPaletteColor(i, 255, (uint8_t)(140 - 108 * u), (uint8_t)(32 * u));
     }
 }
 
-static int heat(float a) {  // palette index for a normalised amplitude (1.0 = packet mean)
-    float t = (a - 0.2f) / 1.6f;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    return (int)(t * 15 + 0.5f);
+static int heat(int i, float a) {
+    float& m = s_wfMean[i];
+    if (!s_wfMeanOk) m = a;
+    m += 0.05f * (a - m);
+    float d = fabsf(a - m) / (m > 0.05f ? m : 0.05f);
+    if (d < 0.08f) {
+        float t = (a - 0.2f) / 1.6f;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        return 1 + (int)(t * 4 + 0.5f);
+    }
+    int k = 6 + (int)((d - 0.08f) / 0.04f);
+    return k > 15 ? 15 : k;
 }
 
 static void drawWave(const app::Snapshot& s) {
     if (s_full) {
         tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
         if (s_wf.getBuffer()) s_wf.fillScreen(0);
+        s_wfMeanOk = false;
+        tft.drawRect(kWfX - 1, kWfY - 1, kWfW + 2, kWfH + 2, DORANGE);
         tft.setFont(&fonts::Font0);
         tft.setTextColor(DIM, BG);
         tft.setTextDatum(textdatum_t::top_left);
@@ -164,7 +185,7 @@ static void drawWave(const app::Snapshot& s) {
     tft.setTextColor(AMBER, BG);
     tft.fillRect(0, kWfY, kWfX - 2, 120, BG);
     tft.drawString(linkLabel(s_wfLink, s.mode), 2, kWfY);
-    tft.setTextColor(s.fresh[s_wfLink] ? GREEN : RED, BG);
+    tft.setTextColor(s.fresh[s_wfLink] ? TEXT : RED, BG);
     char b[24];
     snprintf(b, sizeof(b), "%.0f/s", s.rate[s_wfLink]);
     tft.drawString(b, 2, kWfY + 14);
@@ -180,7 +201,8 @@ static void drawWave(const app::Snapshot& s) {
     if (q != s_wfSeq && s_wf.getBuffer()) {
         s_wfSeq = q;
         s_wf.scroll(0, 2);
-        for (int i = 0; i < kSubcarriers; i++) { s_wf.setColor(heat(row[i])); s_wf.fillRect(i * 5, 0, 5, 2); }
+        for (int i = 0; i < kSubcarriers; i++) { s_wf.setColor(heat(i, row[i])); s_wf.fillRect(i * 5, 0, 5, 2); }
+        s_wfMeanOk = true;
         s_wf.pushSprite(kWfX, kWfY);
     }
 }
@@ -190,7 +212,20 @@ static void bar(int x, int y, int w, int h, float frac, uint16_t col, float mark
     frac = frac < 0 ? 0 : frac > 1 ? 1 : frac;
     tft.fillRect(x, y, (int)(w * frac), h, col);
     tft.fillRect(x + (int)(w * frac), y, w - (int)(w * frac), h, PANEL);
-    if (mark >= 0) tft.drawFastVLine(x + (int)(w * mark), y - 2, h + 4, WHITE);
+    if (mark >= 0) tft.drawFastVLine(x + (int)(w * mark), y - 2, h + 4, TEXT);
+}
+
+// animated tape: tick marks scrolling left under a meter (speed follows the value)
+static void tape(int x, int y, int w, float level) {
+    static float ph = 0;
+    ph += 1.0f + 6.0f * (level > 2 ? 2 : level);
+    tft.fillRect(x, y, w, 5, BG);
+    int off = (int)ph % 10;
+    for (int i = -off; i < w; i += 10) {
+        if (i < 0) continue;
+        int big = ((i + (int)ph) / 10) % 5 == 0;
+        tft.drawFastVLine(x + i, y + (big ? 0 : 2), big ? 5 : 3, big ? GREY : DIM);
+    }
 }
 
 static void drawMotion(const app::Snapshot& s) {
@@ -207,17 +242,18 @@ static void drawMotion(const app::Snapshot& s) {
     tft.setTextColor(DIM, BG);
     if (s.state == Presence::Calibrating) tft.drawString("leave the room for the baseline   ", 6, y + 28);
     else tft.drawString("motion                              ", 6, y + 28);
-    bar(60, y + 30, 250, 12, s.motionLevel / 100.0f, s.motionLevel >= 50 ? AMBER : GREEN, 0.5f);
+    bar(60, y + 30, 250, 12, s.motionLevel / 100.0f, ramp(s.motionLevel / 50.0f), 0.5f);
+    tape(60, y + 44, 250, s.motionLevel / 50.0f);
 
     // per-link motion ratio + static deviation
     int ly = y + 52;
     for (int l = 0; l < kNumLinks; l++) {
-        tft.setTextColor(s.fresh[l] ? AMBER : DIM, BG);
+        tft.setTextColor(s.fresh[l] ? TEXT : DIM, BG);
         tft.setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%-7s %3.0f/s", linkLabel(l, s.mode), s.rate[l]);
         tft.drawString(b, 6, ly + l * 22);
-        bar(100, ly + l * 22, 100, 8, s.ratio[l] / 2.0f, s.ratio[l] >= 1 ? AMBER : GREEN, 0.5f);
-        bar(210, ly + l * 22, 100, 8, s.devRatio[l] / 2.0f, s.devRatio[l] >= 1 ? GOLD : DIM, 0.5f);
+        bar(100, ly + l * 22, 100, 8, s.ratio[l] / 2.0f, ramp(s.ratio[l]), 0.5f);
+        bar(210, ly + l * 22, 100, 8, s.devRatio[l] / 2.0f, ramp(s.devRatio[l]), 0.5f);
     }
     tft.setTextColor(DIM, BG);
     tft.drawString("motion/thr      static change", 100, ly + 66);
@@ -225,7 +261,7 @@ static void drawMotion(const app::Snapshot& s) {
     // breathing + zone
     int by = ly + 82;
     tft.setFont(&fonts::Font2);
-    tft.setTextColor(GREEN, BG);
+    tft.setTextColor(TEXT, BG);
     if (s.bpm > 0) snprintf(b, sizeof(b), "breathing %.1f /min (%s)     ", s.bpm, linkLabel(s.breathLink, s.mode));
     else snprintf(b, sizeof(b), "breathing --  (sit still ~25 s)     ");
     tft.drawString(b, 6, by);
@@ -234,13 +270,13 @@ static void drawMotion(const app::Snapshot& s) {
     if (zn) snprintf(b, sizeof(b), "zone %s %.0f%%          ", zn, s.zoneConf * 100);
     else snprintf(b, sizeof(b), "zone --                ");
     app::zonesUnlock();
-    tft.setTextColor(AMBER, BG);
+    tft.setTextColor(TEXT, BG);
     tft.drawString(b, 6, by + 18);
     // CONTACT target box around the state + which link is disturbed (rough sector hint)
     static bool boxShown = false;
     if (s.contact) {
         int bx = 2, byy = y - 4, bw = 200, bh = 30, c = 8;
-        uint16_t col = RED;
+        uint16_t col = (millis() / 250) & 1 ? RED : DKRED;
         tft.drawFastHLine(bx, byy, c, col); tft.drawFastVLine(bx, byy, c, col);
         tft.drawFastHLine(bx + bw - c, byy, c, col); tft.drawFastVLine(bx + bw - 1, byy, c, col);
         tft.drawFastHLine(bx, byy + bh - 1, c, col); tft.drawFastVLine(bx, byy + bh - c, c, col);
@@ -283,7 +319,7 @@ static void drawZones(const app::Snapshot& s) {
         lastRec = s.recPct + s.recCountdown * 1000;
         lastCount = m.count;
         tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
-        tft.drawRect(kMapX, kMapY, kMapW, kMapH, GOLD);
+        tft.drawRect(kMapX, kMapY, kMapW, kMapH, ORANGE);
         tft.setFont(&fonts::Font0);
         if (s_zu == ZU_PICK_NAME) {
             tft.setTextColor(AMBER);
@@ -295,11 +331,11 @@ static void drawZones(const app::Snapshot& s) {
                 int sx, sy;
                 mapToScreen(m.zones[z].x, m.zones[z].y, sx, sy);
                 bool cur = z == s.zone, sel = z == s_zoneSel;
-                uint16_t c = cur ? GREEN : m.zones[z].n ? AMBER : DIM;
-                if (cur) tft.fillCircle(sx, sy, 12, rgb(20, 70, 45));
+                uint16_t c = cur ? RED : m.zones[z].n ? ORANGE : DIM;
+                if (cur) tft.fillCircle(sx, sy, 12, DKRED);
                 tft.fillCircle(sx, sy, 6, c);
-                if (sel) tft.drawCircle(sx, sy, 10, WHITE);
-                tft.setTextColor(c);
+                if (sel) tft.drawCircle(sx, sy, 10, TEXT);
+                tft.setTextColor(cur ? RED : TEXT);
                 tft.setTextDatum(textdatum_t::top_center);
                 tft.drawString(m.zones[z].name, sx, sy + 9);
             }
@@ -318,8 +354,8 @@ static void drawZones(const app::Snapshot& s) {
         tft.setFont(&fonts::Font0);
         char b[40];
         if (s.recording && s.recCountdown) { tft.setTextColor(GOLD); snprintf(b, sizeof(b), "stand there.. %d", s.recCountdown); }
-        else if (s.recording) { tft.setTextColor(GREEN); snprintf(b, sizeof(b), "REC %d%%", s.recPct); }
-        else if (s_zoneSel >= 0 && s_zoneSel < m.count) { tft.setTextColor(AMBER); snprintf(b, sizeof(b), "%s: %d samples", m.zones[s_zoneSel].name, m.zones[s_zoneSel].n); }
+        else if (s.recording) { tft.setTextColor(RED); snprintf(b, sizeof(b), "REC %d%%", s.recPct); }
+        else if (s_zoneSel >= 0 && s_zoneSel < m.count) { tft.setTextColor(TEXT); snprintf(b, sizeof(b), "%s: %d samples", m.zones[s_zoneSel].name, m.zones[s_zoneSel].n); }
         else b[0] = 0;
         tft.drawString(b, bx - 2, kMapY + 146);
     }
@@ -351,7 +387,7 @@ static void drawSetup(const app::Snapshot& s) {
         tft.setTextDatum(textdatum_t::middle_left);
         tft.drawString(label, 6, yy + 12);
         button(84, yy, 30, 24, "<");
-        tft.setTextColor(AMBER);
+        tft.setTextColor(TEXT);
         tft.setTextDatum(textdatum_t::middle_center);
         tft.drawString(val, 170, yy + 12);
         button(226, yy, 30, 24, ">");
@@ -366,13 +402,13 @@ static void drawSetup(const app::Snapshot& s) {
     tft.setTextColor(DIM);
     tft.setTextDatum(textdatum_t::middle_left);
     tft.drawString("AP", 6, y + 124);
-    tft.setTextColor(macIsZero(S.apBssid) ? RED : GREEN);
+    tft.setTextColor(macIsZero(S.apBssid) ? RED : TEXT);
     tft.drawString(macIsZero(S.apBssid) ? "not set" : "set", 84, y + 124);
     button(140, y + 112, 64, 24, "SCAN");
     button(262, y, 54, 52, "APPLY", GOLD);
     button(262, y + 56, 54, 52, "ABOUT");
     const char* csv[] = {"CSV off", "CSV feat", "CSV raw"};
-    button(4, y + 144, 100, 26, "REBASELINE", GREEN);
+    button(4, y + 144, 100, 26, "REBASELINE", ORANGE);
     button(110, y + 144, 94, 26, csv[S.csvMode % 3]);
     char ip[20];
     tft.setFont(&fonts::Font0);
@@ -491,9 +527,10 @@ static constexpr int kHudX = 0, kHudY = kTabH + 16, kHudW = 200, kHudH = 200;
 enum HudPal : uint8_t { H_BG, H_GRID, H_GREY2, H_GREY, H_LGREY, H_WHITE, H_DORANGE, H_AMBER, H_ORANGE, H_ORED, H_RED,
                         H_DRED, H_MRED, H_DAMBER, H_OGLOW, H_RGLOW };
 static void hudPalette() {
-    static const uint8_t p[16][3] = {{8, 8, 8},     {34, 34, 34},  {70, 70, 70},   {120, 120, 120}, {190, 190, 190}, {240, 240, 230},
-                                     {110, 60, 0},  {255, 184, 0}, {255, 130, 0},  {255, 80, 20},   {255, 40, 30},   {110, 10, 8},
-                                     {170, 20, 15}, {160, 110, 0}, {60, 30, 0},    {50, 6, 4}};
+    // black, greys, the orange frame colour, and the orange -> red ramp
+    static const uint8_t p[16][3] = {{0, 0, 0},     {30, 30, 30},  {70, 70, 70},  {120, 120, 120}, {200, 200, 200}, {240, 240, 240},
+                                     {120, 66, 0},  {255, 140, 0}, {255, 140, 0}, {255, 90, 16},   {255, 32, 32},   {110, 8, 8},
+                                     {170, 16, 16}, {150, 82, 0},  {55, 30, 0},   {45, 4, 4}};
     for (int i = 0; i < 16; i++) s_hud.setPaletteColor(i, p[i][0], p[i][1], p[i][2]);
 }
 
@@ -515,6 +552,7 @@ static Hud s_h;
 static perim::PerimMap s_pm;  // copy of the base map (static: too big for the loop stack)
 enum HudPlace { HP_IDLE, HP_PICK, HP_MOVE };
 static HudPlace s_hp = HP_IDLE;
+static uint32_t s_lockMs = 0;
 static int s_hpSel = -1;
 
 // classic modes: trail of the link-midpoint estimate, kept here
@@ -703,14 +741,28 @@ static void drawHudMap() {
             s_hud.drawString(lb, x, y + 15);
         }
     }
-    // contact: pulsing corner-bracket target + expanding ping
+    // contact: lock-on reticle (brackets close in over 0.6 s), then a pulsing locked target + ping
+    static bool was = false;
+    if (h.contact && !was) s_lockMs = t;
+    was = h.contact;
     if (h.contact) {
         int x = hx(h.cx), y = hy(h.cy);
-        int r = (t % 1000) / 25;
-        s_hud.setColor(r < 20 ? H_MRED : H_RGLOW);
-        s_hud.drawCircle(x, y, 6 + r);
-        int b = 10 + (int)(3 * sinf(t / 120.0f)), c = 5;
-        s_hud.setColor((t / 250) & 1 ? H_RED : H_MRED);
+        uint32_t age = t - s_lockMs;
+        bool locked = age >= 600;
+        int b, c = 5;
+        if (!locked) {
+            b = 10 + (int)(34 * (1.0f - age / 600.0f));
+            s_hud.setColor(H_ORANGE);
+            s_hud.drawFastHLine(x - b - 6, y, b - 4); s_hud.drawFastHLine(x + 10, y, b - 4);
+            s_hud.drawFastVLine(x, y - b - 6, b - 4); s_hud.drawFastVLine(x, y + 10, b - 4);
+            c = 8;
+        } else {
+            int r = (t % 1000) / 25;
+            s_hud.setColor(r < 20 ? H_MRED : H_RGLOW);
+            s_hud.drawCircle(x, y, 6 + r);
+            b = 10 + (int)(3 * sinf(t / 120.0f));
+        }
+        s_hud.setColor(!locked || ((t / 250) & 1) ? H_RED : H_MRED);
         s_hud.drawFastHLine(x - b, y - b, c); s_hud.drawFastVLine(x - b, y - b, c);
         s_hud.drawFastHLine(x + b - c + 1, y - b, c); s_hud.drawFastVLine(x + b, y - b, c);
         s_hud.drawFastHLine(x - b, y + b, c); s_hud.drawFastVLine(x - b, y + b - c + 1, c);
@@ -718,7 +770,8 @@ static void drawHudMap() {
         s_hud.fillCircle(x, y, 2);
         s_hud.setTextColor(H_RED);
         s_hud.setTextDatum(textdatum_t::bottom_center);
-        s_hud.drawString("CONTACT est.", x, y - b - 3);
+        if (!locked) s_hud.drawString("ACQUIRING", x, y - b - 3);
+        else if ((t / 300) & 1) s_hud.drawString("LOCK  est.", x, y - b - 3);
     }
     s_hud.pushSprite(kHudX, kHudY);
 }
@@ -759,7 +812,8 @@ static void drawHudPanel(const app::Snapshot& s) {
         if (h.perimeter) snprintf(b, sizeof(b), "%s", h.trend > 0 ? "est. -> BASE" : h.trend < 0 ? "est. AWAY" : "est. on links");
         else snprintf(b, sizeof(b), "sig %s", h.trend > 0 ? "CLOSING" : h.trend < 0 ? "OPENING" : "STEADY");
         tft.drawString(b, x + w / 2 - 1, y + 20);
-        snprintf(b, sizeof(b), "x%.1f thr", h.strength);
+        bool locked = millis() - s_lockMs >= 600;
+        snprintf(b, sizeof(b), "%s x%.1f", locked ? "LOCK" : "ACQ.", h.strength);
         tft.drawString(b, x + w / 2 - 1, y + 31);
     } else {
         tft.drawRect(x, y, w - 2, 44, GREY);
@@ -768,14 +822,15 @@ static void drawHudPanel(const app::Snapshot& s) {
         tft.setTextDatum(textdatum_t::top_center);
         tft.drawString("CLEAR", x + w / 2 - 1, y + 12);
     }
+
     tft.setFont(&fonts::Font0);
     tft.setTextDatum(textdatum_t::top_left);
     tft.setTextColor(GREY, BG);
-    tft.drawString("link lines only:", x, y + 50);
-    tft.drawString("no range/bearing", x, y + 60);
+    tft.drawString("link lines only:", x, y + 56);
+    tft.drawString("no range/bearing", x, y + 66);
     if (h.perimeter) {
         snprintf(b, sizeof(b), "id %04X grp %04X", app::perimSelfId(), (unsigned)(app::perimGroupId() & 0xffff));
-        tft.drawString(b, x, y + 72);
+        tft.drawString(b, x, y + 77);
         const char* pl = s_hp == HP_IDLE ? "PLACE" : s_hp == HP_PICK ? "PICK.." : "TAP MAP";
         button(x, 184, 56, 24, pl, s_hp == HP_IDLE ? AMBER : RED, s_hp != HP_IDLE);
         button(x + 60, 184, 54, 24, "RING", GREY);
@@ -798,7 +853,7 @@ static void drawHud(const app::Snapshot& s) {
         hudPalette();
     }
     uint32_t now = millis();
-    if (s_full || now - lastMap >= 90) {
+    if (s_full || now - lastMap >= (uint32_t)kFrameMs) {
         lastMap = now;
         buildHud(s);
         drawHudMap();
@@ -807,6 +862,7 @@ static void drawHud(const app::Snapshot& s) {
         lastPanel = now;
         drawHudPanel(s);
     }
+    tape(206, kHudY + 58 + 47, 110, s_h.strength);  // animated tape under the CONTACT/CLEAR block
 }
 
 static void touchHud(int x, int y) {
@@ -834,38 +890,64 @@ static void touchHud(int x, int y) {
 }
 
 // ---------- public ----------
-void splash() {
-    tft.fillScreen(BG);
-    // corner wordmark + series tag
+static void splashContent() {
     wordmark(8, 8, 2);
     tft.setFont(&fonts::Font0);
     tft.setTextColor(DIM);
     tft.setTextDatum(textdatum_t::top_right);
     tft.drawString("v" CSI_SENSE_VERSION, 312, 10);
+    tft.drawRect(4, 34, 312, 152, DORANGE);  // frame with orange corner brackets
+    for (int k = 0; k < 4; k++) {
+        int x = k & 1 ? 315 : 4, y = k & 2 ? 185 : 34, dx = k & 1 ? -1 : 1, dy = k & 2 ? -1 : 1;
+        tft.drawFastHLine(dx > 0 ? x : x - 13, y, 14, ORANGE);
+        tft.drawFastVLine(x, dy > 0 ? y : y - 13, 14, ORANGE);
+    }
     tft.setTextDatum(textdatum_t::middle_center);
     tft.setFont(&fonts::Font4);
-    tft.setTextColor(AMBER);
+    tft.setTextColor(ORANGE);
     tft.drawString("CYD-CSI-SENSE", 160, 74);
     tft.setFont(&fonts::Font2);
-    tft.setTextColor(GOLD);
+    tft.setTextColor(TEXT);
     tft.drawString("by JMSCNC", 160, 100);
-    tft.setTextColor(GREEN);
+    tft.setTextColor(RED);
     tft.drawString("Spin the stock. Read the signal.", 160, 124);
-    // a little green "signal" squiggle
+    // the "signal": grey where quiet, orange -> red where it swings
     for (int x = 40; x < 280; x++) {
-        float t = (x - 40) / 240.0f;
-        int y = 150 + (int)(8 * sinf(t * 18) * sinf(t * 3.14f));
-        tft.drawPixel(x, y, GREEN);
-        tft.drawPixel(x, y + 1, rgb(40, 110, 70));
+        float t = (x - 40) / 240.0f, a = sinf(t * 3.14f);
+        int y = 150 + (int)(8 * sinf(t * 18) * a);
+        uint16_t c = ramp(a * 2.6f);
+        tft.drawPixel(x, y, c);
+        tft.drawPixel(x, y + 1, c);
     }
     tft.setFont(&fonts::Font0);
-    tft.setTextColor(WHITE);
+    tft.setTextColor(TEXT);
     tft.drawString("Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com)", 160, 176);
+    tft.setTextColor(GREY);
+    tft.drawString("GPL-3.0-or-later, keep this attribution (see NOTICE.md)", 160, 196);
+    tft.drawString("jmscnc.com  patreon.com/cw/jmscnc  x.com/stungod", 160, 208);
+    tft.drawString("youtube.com/@revjmoney  buymeacoffee.com/revjmoney", 160, 220);
     tft.setTextColor(DIM);
-    tft.drawString("GPL-3.0-or-later, keep this attribution (see NOTICE.md)", 160, 190);
-    tft.drawString("jmscnc.com  patreon.com/cw/jmscnc  x.com/stungod", 160, 206);
-    tft.drawString("youtube.com/@revjmoney  buymeacoffee.com/revjmoney", 160, 218);
-    tft.drawString("for use in your own home only", 160, 231);
+    tft.drawString("for use in your own home only", 160, 232);
+}
+
+// boot / about screen with a scanline sweep: each 6 px band is revealed under an orange line
+void splash() {
+    tft.fillScreen(BG);
+    for (int y = 0; y < 240; y += 6) {
+        tft.fillRect(0, y, 320, 6, BG);
+        tft.setClipRect(0, y, 320, 6);
+        splashContent();
+        tft.clearClipRect();
+        if (y + 6 < 240) {
+            tft.drawFastHLine(0, y + 6, 320, ORANGE);
+            if (y + 7 < 240) tft.drawFastHLine(0, y + 7, 320, DORANGE);
+        }
+        delay(12);  // ~0.5 s sweep
+    }
+    tft.fillRect(0, 234, 320, 6, BG);
+    tft.setClipRect(0, 234, 320, 6);
+    splashContent();
+    tft.clearClipRect();
     s_full = true;
 }
 
@@ -908,7 +990,7 @@ void loop() {
     }
     wasDown = down;
 
-    if (millis() - lastDraw < 50 && !s_full) return;
+    if (millis() - lastDraw < (uint32_t)kFrameMs && !s_full) return;
     lastDraw = millis();
     if (s_full) { spritesFor(s_scr); tft.fillScreen(BG); tabs(); }
     statusLine(s);

@@ -4,22 +4,31 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CYD-CSI-SENSE by JMSCNC</title>
 <style>
-:root{--bg:#0b0b0b;--panel:#18160f;--amber:#FFB800;--gold:#F2B52E;--green:#7FFFB0;--dim:#6e6450;--red:#ff463c}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e8e6dc;font:14px/1.4 system-ui,sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid #2a261c}
-.wm{font:700 13px "JetBrains Mono",ui-monospace,monospace;color:var(--amber);letter-spacing:1px}
-h1{font:600 17px "JetBrains Mono",ui-monospace,monospace;margin:0;color:var(--amber)}h1 small{color:var(--gold);font-weight:400}
+/* JMSCNC device theme (Jason's spec): pure black, orange frames, light grey text, red alerts */
+:root{--bg:#000;--or:#FF8C00;--dor:#7a4300;--tx:#C8C8C8;--dim:#6e6e6e;--red:#FF2020;--dred:#700a0a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.4 ui-monospace,"JetBrains Mono",monospace}
+header{position:relative;display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--or);overflow:hidden}
+header:after{content:"";position:absolute;left:-30%;bottom:0;width:30%;height:2px;background:linear-gradient(90deg,transparent,var(--or),transparent);animation:scan 3s linear infinite}
+@keyframes scan{to{left:100%}}
+.wm{font:700 13px ui-monospace,monospace;color:var(--or);letter-spacing:1px}
+h1{font:600 17px ui-monospace,monospace;margin:0;color:var(--or)}h1 small{color:var(--tx);font-weight:400}
 main{display:grid;gap:12px;padding:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.card{background:var(--panel);border:1px solid #2a261c;border-radius:8px;padding:12px}
-.card h2{margin:0 0 8px;font:600 12px ui-monospace,monospace;color:var(--dim);text-transform:uppercase;letter-spacing:1px}
-.state{font:700 34px ui-monospace,monospace}.Moving{color:var(--amber)}.Still{color:var(--green)}.Empty{color:var(--dim)}.Calibrating{color:#50a0ff}
-.bar{height:12px;background:#2a261c;border-radius:3px;position:relative;margin:6px 0}.bar i{display:block;height:100%;border-radius:3px;background:var(--green)}
-.bar b{position:absolute;left:50%;top:-3px;bottom:-3px;width:2px;background:#eee}
-.mono{font-family:ui-monospace,monospace}.dim{color:var(--dim)}.contact{display:none;border:2px solid var(--red);color:var(--red);font:700 18px ui-monospace,monospace;padding:4px 8px;margin-bottom:6px;animation:bl 1s steps(2) infinite}
-@keyframes bl{50%{border-color:#7a1a14}}.warn{color:#fff;background:var(--red);padding:4px 8px;border-radius:4px;display:none;margin-top:6px}
-canvas{width:100%;background:#000;border-radius:4px}
-button,select{background:var(--panel);color:var(--amber);border:1px solid var(--amber);border-radius:4px;padding:6px 10px;font:600 13px ui-monospace,monospace;cursor:pointer}
-footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top:1px solid #2a261c}footer a{color:var(--gold)}
+.card{background:var(--bg);border:1px solid var(--or);border-radius:2px;padding:12px;position:relative}
+.card:before,.card:after{content:"";position:absolute;width:10px;height:10px;border:2px solid var(--or)}
+.card:before{left:-2px;top:-2px;border-right:0;border-bottom:0}.card:after{right:-2px;bottom:-2px;border-left:0;border-top:0}
+.card h2{margin:0 0 8px;font:600 12px ui-monospace,monospace;color:var(--or);text-transform:uppercase;letter-spacing:1px}.card h2 small{color:var(--dim);text-transform:none}
+.state{font:700 34px ui-monospace,monospace}.Moving{color:var(--or)}.Still{color:var(--tx)}.Empty{color:var(--dim)}.Calibrating{color:var(--or);animation:bl 1s steps(2) infinite}
+.bar{height:12px;background:#141414;border:1px solid #2a2a2a;position:relative;margin:6px 0;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--dim)}
+.bar:after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 18px,#000 18px 20px);animation:tape 1.2s linear infinite;opacity:.55}
+@keyframes tape{to{background-position:20px 0}}
+.bar b{position:absolute;left:50%;top:-3px;bottom:-3px;width:2px;background:var(--tx);z-index:1}
+.dim{color:var(--dim)}.contact{display:none;border:2px solid var(--red);color:var(--red);font:700 18px ui-monospace,monospace;padding:4px 8px;margin-bottom:6px;animation:bl .6s steps(2) infinite}
+@keyframes bl{50%{border-color:var(--dred);color:var(--dred)}}.warn{color:#000;background:var(--red);padding:4px 8px;display:none;margin-top:6px}
+canvas{width:100%;background:#000;border:1px solid #222}
+button,select{background:#000;color:var(--or);border:1px solid var(--or);border-radius:2px;padding:6px 10px;font:600 13px ui-monospace,monospace;cursor:pointer}
+button:hover{background:var(--or);color:#000}
+footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top:1px solid var(--or)}footer a{color:var(--or)}footer b{color:var(--tx)}
 </style></head><body>
 <header><span class="wm">JMSCNC</span><h1>CYD-CSI-SENSE <small>by JMSCNC</small></h1><span class="dim mono" id="mode"></span></header>
 <main>
@@ -41,40 +50,48 @@ footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top
 <a href="https://youtube.com/@revjmoney">YouTube @revjmoney</a> · <a href="https://revjmoney.com">revjmoney.com</a> · <a href="https://buymeacoffee.com/revjmoney">Buy me a coffee</a></footer>
 <script>
 const $=id=>document.getElementById(id);let S=null;
+const OR='#FF8C00',RD='#FF2020',TX='#C8C8C8',DIM='#5a5a5a';
+function ramp(r){return r<.5?DIM:r<1?'#9a5400':r<2?OR:r<4?'#ff5a10':RD}
 async function j(u,o){const r=await fetch(u,o);return r.json()}
 function draw(){if(!S)return;
 $('st').textContent=S.state;$('st').className='state '+S.state[0]+S.state.slice(1).toLowerCase();
 $('mode').textContent=S.mode+' · ch '+S.channel+(S.helper?' · helper ok':' · helper --');
-$('ml').textContent=S.state=='CALIBRATING'?('calibrating '+S.calib+'%'):S.level;$('mb').style.width=S.level+'%';$('mb').style.background=S.level>=50?'#FFB800':'#7FFFB0';
+$('ml').textContent=S.state=='CALIBRATING'?('calibrating '+S.calib+'%'):S.level;$('mb').style.width=S.level+'%';$('mb').style.background=ramp(S.level/50);
 $('br').textContent=S.bpm>0?('breathing '+S.bpm.toFixed(1)+' /min'):'breathing -- (sit still ~25 s)';
 $('zn').textContent=S.zone>=0?('zone '+S.zones[S.zone].n+' '+Math.round(S.zconf*100)+'%'):'zone --';
 $('dw').style.display=(S.drift||S.moved)?'block':'none';
 $('ct').style.display=S.contact?'block':'none';
 $('ct').textContent='CONTACT '+(S.trend>0?'· signal CLOSING ▲':S.trend<0?'· signal OPENING ▼':'')+(S.clink>=0?' · '+S.links[S.clink].name:'');
-$('links').innerHTML=S.links.map((l,i)=>`<div style="${S.contact&&i==S.clink?'color:#ff463c':''}">${l.name.padEnd(8)} ${l.fresh?'<span style="color:#7FFFB0">live</span>':'<span class=dim>quiet</span>'} ${l.rate.toFixed(0)}/s ${l.rssi.toFixed(0)} dBm<div class=bar><i style="width:${Math.min(100,l.ratio*50)}%"></i><b></b></div></div>`).join('');
+$('links').innerHTML=S.links.map((l,i)=>`<div style="${S.contact&&i==S.clink?'color:'+RD:''}">${l.name.padEnd(8)} ${l.fresh?'<span>live</span>':'<span class=dim>quiet</span>'} ${l.rate.toFixed(0)}/s ${l.rssi.toFixed(0)} dBm<div class=bar><i style="width:${Math.min(100,l.ratio*50)}%;background:${ramp(Math.max(l.ratio,l.dev||0))}"></i><b></b></div></div>`).join('');
 [...$('wl').options].forEach((o,i)=>o.textContent=S.links[i].name);
 const c=$('mh').getContext('2d'),W=600,H=160;c.fillStyle='#000';c.fillRect(0,0,W,H);c.strokeStyle='#444';c.beginPath();c.moveTo(0,H/2);c.lineTo(W,H/2);c.stroke();
-c.strokeStyle='#7FFFB0';c.lineWidth=2;c.beginPath();S.hist.forEach((v,i)=>{const x=i*W/119,y=H-v*H/100;i?c.lineTo(x,y):c.moveTo(x,y)});c.stroke();
-const z=$('zm').getContext('2d');z.fillStyle='#000';z.fillRect(0,0,500,320);z.strokeStyle='#F2B52E';z.strokeRect(4,4,492,312);z.font='14px monospace';z.textAlign='center';
-S.zones.forEach((q,i)=>{const x=12+q.x*476/1000,y=12+q.y*296/1000;const cur=i==S.zone;if(cur){z.fillStyle='#14462d';z.beginPath();z.arc(x,y,22,0,7);z.fill()}
-z.fillStyle=cur?'#7FFFB0':(q.s?'#FFB800':'#6e6450');z.beginPath();z.arc(x,y,8,0,7);z.fill();z.fillText(q.n,x,y+26)});}
+c.lineWidth=2;for(let i=1;i<S.hist.length;i++){const v=S.hist[i];c.strokeStyle=ramp(v/50);c.beginPath();c.moveTo((i-1)*W/119,H-S.hist[i-1]*H/100);c.lineTo(i*W/119,H-v*H/100);c.stroke()}
+const z=$('zm').getContext('2d');z.fillStyle='#000';z.fillRect(0,0,500,320);z.strokeStyle=OR;z.strokeRect(4,4,492,312);z.font='14px monospace';z.textAlign='center';
+S.zones.forEach((q,i)=>{const x=12+q.x*476/1000,y=12+q.y*296/1000;const cur=i==S.zone;if(cur){z.strokeStyle=RD;z.lineWidth=2;const r=16+6*Math.sin(Date.now()/150);z.strokeRect(x-r,y-r,2*r,2*r);z.lineWidth=1}
+z.fillStyle=cur?RD:(q.s?OR:'#6e6e6e');z.beginPath();z.arc(x,y,8,0,7);z.fill();z.fillStyle=TX;z.fillText(q.n,x,y+26)});}
 let wfRow=0;async function wave(){try{const w=await j('/api/wave?link='+$('wl').value);const c=$('wf').getContext('2d');
-const img=c.getImageData(0,0,520,198);c.putImageData(img,0,2);w.a.forEach((a,i)=>{let t=Math.max(0,Math.min(1,(a-0.2)/1.6));
-c.fillStyle=t<.5?`rgb(0,${255*t*2|0},${80*(1-t*2)|0})`:`rgb(${255*(t-.5)*2|0},${255-71*(t-.5)*2|0},0)`;c.fillRect(i*10,0,10,2)})}catch(e){}}
-function lc(s){return s<.9?'#464646':s<1?'#a06e00':s<2?'#ff8200':s<4?'#ff5014':'#ff281e'}
-async function perim(){try{const P=await j('/api/perim');$('pc').style.display=P.on?'block':'none';if(!P.on)return;
-const c=$('pm').getContext('2d'),W=420,k=(W-40)/1000,X=v=>20+v*k;c.fillStyle='#080808';c.fillRect(0,0,W,W);
+const img=c.getImageData(0,0,520,198);c.putImageData(img,0,2);w.a.forEach((a,i)=>{
+// grey = amplitude while steady; orange -> red = change vs this subcarrier's running mean (same as the CYD)
+wm[i]=wm[i]===undefined?a:wm[i]+.05*(a-wm[i]);const d=Math.abs(a-wm[i])/Math.max(wm[i],.05);
+if(d<.08){const g=30+Math.min(1,Math.max(0,(a-.2)/1.6))*110|0;c.fillStyle=`rgb(${g},${g},${g})`}
+else{const t=Math.min(1,(d-.08)/.36);c.fillStyle=`rgb(255,${140-108*t|0},${32*t|0})`}c.fillRect(i*10,0,10,2)})}catch(e){}}
+let wm=[];$('wl').onchange=()=>{wm=[]};
+function lc(s){return s<.9?'#464646':s<1?'#9a5400':s<2?OR:s<4?'#ff5a10':RD}let lockT=0;
+let PD=null;async function perimFetch(){try{PD=await j('/api/perim')}catch(e){}}setInterval(perimFetch,500);
+function perim(){try{const P=PD;if(!P)return;$('pc').style.display=P.on?'block':'none';if(!P.on)return;
+const c=$('pm').getContext('2d'),W=420,k=(W-40)/1000,X=v=>20+v*k;c.fillStyle='#000';c.fillRect(0,0,W,W);
 c.strokeStyle='#222';c.beginPath();c.arc(W/2,W/2,95,0,7);c.stroke();c.beginPath();c.arc(W/2,W/2,190,0,7);c.stroke();
 const N={};P.nodes.forEach(n=>N[n.id]=n);
 P.links.forEach(([a,b,s])=>{if(!N[a]||!N[b])return;c.strokeStyle=lc(s);c.lineWidth=s>=1?3:1;c.beginPath();c.moveTo(X(N[a].x),X(N[a].y));c.lineTo(X(N[b].x),X(N[b].y));c.stroke()});
-c.lineWidth=2;c.strokeStyle='#aa140f';c.beginPath();P.trail.forEach(([x,y],i)=>i?c.lineTo(X(x),X(y)):c.moveTo(X(x),X(y)));c.stroke();
+c.lineWidth=2;c.strokeStyle='#a01010';c.beginPath();P.trail.forEach(([x,y],i)=>i?c.lineTo(X(x),X(y)):c.moveTo(X(x),X(y)));c.stroke();
 c.font='11px monospace';c.textAlign='center';
-P.nodes.forEach(n=>{const al=n.age<10;c.fillStyle=n.id==P.base?'#ffb800':al?'#bebebe':'#464646';
+P.nodes.forEach(n=>{const al=n.age<10;c.fillStyle=n.id==P.base?OR:al?TX:'#464646';
 if(n.id==P.base)c.fillRect(X(n.x)-5,X(n.y)-5,10,10);else{c.beginPath();c.arc(X(n.x),X(n.y),4,0,7);c.fill()}
 c.fillStyle='#8c8c8c';c.fillText((n.id&255).toString(16).toUpperCase().padStart(2,'0')+(n.v?' '+(n.v/1000).toFixed(1)+'V':''),X(n.x),X(n.y)+16)});
-if(P.c.on){const x=X(P.c.x),y=X(P.c.y);c.strokeStyle='#ff281e';c.lineWidth=2;c.strokeRect(x-12,y-12,24,24);c.fillStyle='#ff281e';
-c.fillText('CONTACT est.'+(P.c.t>0?' -> base':P.c.t<0?' away':''),x,y-18)}}catch(e){}}
-setInterval(perim,500);
+if(P.c.on){if(!lockT)lockT=Date.now();const a=Math.min(1,(Date.now()-lockT)/600),r=12+30*(1-a),x=X(P.c.x),y=X(P.c.y),k2=6;
+c.strokeStyle=RD;c.lineWidth=2;c.beginPath();[[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([sx,sy])=>{c.moveTo(x+sx*r,y+sy*(r-k2));c.lineTo(x+sx*r,y+sy*r);c.lineTo(x+sx*(r-k2),y+sy*r)});c.stroke();
+c.fillStyle=RD;if(a<1||(Date.now()/300|0)%2)c.fillText((a<1?'ACQUIRING':'LOCK')+' · CONTACT est.'+(P.c.t>0?' -> base':P.c.t<0?' away':''),x,y-r-6)}else lockT=0}catch(e){}}
+setInterval(perim,40);
 async function tick(){try{S=await j('/api/state');draw()}catch(e){}}
 setInterval(tick,500);setInterval(wave,200);tick();
 $('ma').onclick=()=>{if(confirm('Switch mode? The CYD and helper reboot.'))fetch('/api/mode?m='+$('ms').value,{method:'POST'})};

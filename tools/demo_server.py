@@ -2,7 +2,7 @@
 # CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 # SPDX-License-Identifier: GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
 """Serves web/index.html with DEMO (made-up) /api data so the dashboard can be previewed or
-screenshotted without a CYD. Usage: python tools/demo_server.py [port]"""
+screenshotted without a CYD. Usage: python tools/demo_server.py [port] [--contact] [--perim]"""
 import http.server
 import json
 import math
@@ -11,6 +11,28 @@ import sys
 import time
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "web")
+
+
+def demo_perim():
+    """--perim: the SIMULATED ring from tools/out/sim_perim.log at t=78 s (run test/host/build/sim_perimeter)."""
+    log = os.path.join(os.path.dirname(__file__), "out", "sim_perim.log")
+    if "--perim" not in sys.argv or not os.path.exists(log):
+        return {"on": False}
+    tm = lambda x, y: (int((x + 20) * 25), int((20 - y) * 25))  # noqa: E731
+    nodes, links, trail, c, base = [], [], [], None, 0
+    for line in open(log):
+        p = line.strip().split(",")
+        if p[0] == "N" and p[5] == "0":
+            x, y = tm(float(p[2]), float(p[3]))
+            if p[4] == "1":
+                base = int(p[1])
+            nodes.append({"id": int(p[1]), "x": x, "y": y, "v": 0 if p[4] == "1" else 3900, "h": 1, "age": 0})
+        elif p[0] == "L" and float(p[1]) == 78.0:
+            links.append([int(p[2]), int(p[3]), float(p[4])])
+        elif p[0] == "T" and 66 < float(p[1]) <= 78 and p[5] == "1":
+            trail.append(list(tm(float(p[6]), float(p[7]))))
+            c = {"on": True, "x": trail[-1][0], "y": trail[-1][1], "t": int(p[8]), "s": float(p[9])}
+    return {"on": True, "base": base, "nodes": nodes, "links": links, "c": c or {"on": False}, "trail": trail}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -41,8 +63,12 @@ class H(http.server.BaseHTTPRequestHandler):
                           {"n": "DOOR", "x": 900, "y": 880, "s": 20}],
                 "hist": hist}))
         if self.path.startswith("/api/wave"):
-            a = [1 + 0.25 * math.sin(i * 0.3 + t * 0.7) + 0.05 * math.sin(t * 9 + i) for i in range(52)]
+            burst = 0.35 if (t % 8) < 3 else 0.0  # a 3 s "someone moves" burst every 8 s
+            a = [1 + 0.25 * math.sin(i * 0.3) + 0.01 * math.sin(t * 9 + i) + burst * math.exp(-((i - 30) / 8) ** 2) * math.sin(t * 7 + i)
+                 for i in range(52)]
             return self.send(json.dumps({"a": a}))
+        if self.path.startswith("/api/perim"):
+            return self.send(json.dumps(demo_perim()))
         self.send_response(404)
         self.end_headers()
 
@@ -51,6 +77,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8099
+    nums = [a for a in sys.argv[1:] if a.isdigit()]
+    port = int(nums[0]) if nums else 8099
     print("demo dashboard on http://127.0.0.1:%d (DEMO data)" % port)
     http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
