@@ -30,12 +30,15 @@ constexpr int kMaxLinks = 64;    // undirected links on the base map
 constexpr int kMaxEntries = 12;  // links per summary (= kMaxNbr)
 constexpr uint8_t kTtl = 8;      // max hops a summary travels
 constexpr uint16_t kMagicP = 0x4D50;  // "PM"
-constexpr uint8_t kPVer = 1;
+constexpr uint8_t kPVer = 2;
 constexpr int kMapSize = 1000;   // map units, square
 constexpr int kTrailMax = 24;
 
-enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2 };
-enum PFlags : uint8_t { PF_BASE = 1, PF_LOWPOWER = 2, PF_NODE_BUILD = 4 };
+enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3 };
+enum PFlags : uint8_t {
+    PF_BASE = 1, PF_LOWPOWER = 2, PF_NODE_BUILD = 4,
+    PF_HAS_DISPLAY = 8, PF_DISP_ON = 16
+};
 
 // ---- keys / ids ----
 uint64_t siphash24(const uint8_t key[16], const uint8_t* m, size_t n);
@@ -56,9 +59,21 @@ struct __attribute__((packed)) PHeader {
 struct __attribute__((packed)) PBeacon {
     PHeader h;
     uint16_t seq;
-    uint8_t flags, hops;  // hops to the base (0 = base, 0xff = unknown)
+    uint8_t flags, hops;  // hops to the base (0 = master/base, 0xff = unknown)
     uint16_t vbatMv;      // 0 = not measured
     uint8_t nNbr, hz;
+    uint8_t nodeNum;      // 1..N, 0 = not yet assigned
+    uint8_t pad;
+    uint32_t joinSeq;     // 1 = first to join, 0 = unassigned; lower wins master election
+    uint64_t tag;
+};
+enum PCtrlCmd : uint8_t { PC_JOIN = 1, PC_ASSIGN = 2, PC_DISP = 3 };
+struct __attribute__((packed)) PCtrl {
+    PHeader h;
+    uint8_t cmd, nodeNum;
+    uint16_t target;      // wire id; 0 = all (PC_DISP)
+    uint32_t joinSeq;
+    uint8_t disp, pad;    // 0 off, 1 on, 0xff n/a
     uint64_t tag;
 };
 struct __attribute__((packed)) PEntry {
@@ -137,6 +152,8 @@ struct Neighbor {
     uint16_t vbat = 0;
     float rssi = 0;
     uint32_t lastMs = 0;
+    uint8_t nodeNum = 0;
+    uint32_t joinSeq = 0;
 };
 class NeighborTable {
 public:
@@ -150,6 +167,74 @@ public:
     Neighbor n[kMaxNbr];
 };
 
+
+// ---- layout shapes (slot positions + expected tripwire pairs) ----
+enum LayoutShape : uint8_t { SHAPE_TRIANGLE = 0, SHAPE_SQUARE = 1, SHAPE_CIRCLE = 2, SHAPE_OCTAGON = 3, SHAPE_COUNT = 4 };
+const char* shapeName(LayoutShape s);
+LayoutShape shapeFromName(const char* s);  // unknown -> SHAPE_CIRCLE
+// triangle 3, square 4, octagon 8, circle = circleN (clamped 3..kMaxNodes-1)
+int shapeSlotCount(LayoutShape s, int circleN);
+int shapeNeedCount(LayoutShape s, int circleN);  // nodes needed for a full shape (not counting the base)
+void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y);
+// expected tripwire edges (and useful diagonals/chords) as slot-slot pairs; returns count
+int shapeExpectedPairs(LayoutShape s, int circleN, uint8_t* a, uint8_t* b, int max);
+
+// Nearest-neighbour ring order from a pairwise RSSI matrix (higher = closer).
+// rssi is n*n, row-major; missing links can be -100. Fallback: sort by id (MAC order).
+// Writes n ids into order[] and returns n.
+int ringOrderFromRssi(const uint16_t* ids, const int8_t* rssi, int n, uint16_t* order);
+
+// ---- cluster numbering + master election (portable, host-tested) ----
+// Lowest joinSeq wins; joinSeq 0 (unassigned) never beats an assigned node; ties broken
+// by MAC (lowest). Fail over when the master is silent; a returned earlier node (lower
+// joinSeq) reclaims after kElectReclaimMs. First node to boot, if alone after the listen
+// window, becomes node 1 / joinSeq 1 / master.
+constexpr uint32_t kElectListenMs = 4000;
+constexpr uint32_t kElectFailMs = 10000;
+constexpr uint32_t kElectReclaimMs = 2000;
+struct Announce {
+    bool used = false;
+    uint16_t id = 0;
+    uint8_t mac[6] = {};
+    uint8_t nodeNum = 0;
+    uint32_t joinSeq = 0;
+    uint8_t flags = 0;
+    uint32_t lastMs = 0;
+};
+class ClusterElect {
+public:
+    void reset();
+    void setSelf(uint16_t id, const uint8_t* mac, uint8_t nodeNum, uint32_t joinSeq, uint8_t flags);
+    void setListenUntil(uint32_t ms) { listenUntilMs_ = ms; }
+    void hear(const Announce& a, uint32_t nowMs);
+    void expire(uint32_t nowMs, uint32_t timeoutMs = 10000);
+    // bit0 identity changed, bit1 became master, bit2 left master, bit3 want PC_JOIN
+    uint8_t tick(uint32_t nowMs);
+    bool isMaster() const { return self.flags & PF_BASE; }
+    bool listening(uint32_t nowMs) const { return nowMs < listenUntilMs_; }
+    uint16_t masterId() const { return masterId_; }
+    uint8_t selfNum() const { return self.nodeNum; }
+    uint32_t selfJoinSeq() const { return self.joinSeq; }
+    uint8_t assignNext(uint16_t id, const uint8_t* mac, uint32_t* joinSeqOut);
+    void applyAssign(uint8_t nodeNum, uint32_t joinSeq);
+    static bool better(uint32_t jsA, const uint8_t* macA, uint32_t jsB, const uint8_t* macB);
+
+    Announce self;
+    Announce peers[kMaxNodes];
+    uint16_t masterId_ = 0;
+    uint32_t nextJoinSeq_ = 1;
+    uint8_t nextNum_ = 1;
+    uint32_t listenUntilMs_ = 0;
+    uint32_t betterSinceMs_ = 0;
+    uint16_t betterId_ = 0;
+
+private:
+    const Announce* pickBest() const;
+    void becomeMaster();
+    void leaveMaster();
+    void bumpWatermarks();
+};
+
 // ---- base-station map ----
 struct MapNode {
     bool used = false;
@@ -158,7 +243,11 @@ struct MapNode {
     uint16_t vbat = 0;
     uint8_t hops = 0xff, flags = 0;
     int16_t x = 0, y = 0;  // map units 0..kMapSize
-    bool placed = false;   // manual placement (else ring layout)
+    bool placed = false;   // manual freeform x,y (overrides slot)
+    int8_t slot = -1;      // shape slot, -1 none yet
+    bool slotLocked = false;  // manual slot assignment; overrides auto-arrange
+    uint8_t nodeNum = 0;   // stable 1..N cluster number
+    uint32_t joinSeq = 0;
 };
 struct MapLink {
     bool used = false;
@@ -182,16 +271,31 @@ class PerimMap {
 public:
     void reset(uint16_t baseId);
     void ingest(const PSummaryHead& h, const PEntry* e, uint32_t nowMs);
-    void touchNode(uint16_t id, uint16_t vbat, uint8_t hops, uint8_t flags, uint32_t nowMs);
     void place(uint16_t id, int x, int y);
     void unplaceAll();
-    void layout();                 // ring layout for nodes without a manual position
+    void assignSlot(uint16_t id, int slot);  // slot < 0 clears a manual slot
+    void clearSlots();                       // drop manual slots + freeform; auto-arrange
+    void setShape(LayoutShape s, int circleN = 0);
+    void layout();                 // shape slots; auto-arrange unlocked nodes (approx.)
     void update(uint32_t nowMs);   // contact estimate + trail, call at ~2 Hz
     int findNode(uint16_t id) const;
     int nodeCount() const;
     int linkCount() const;
+    int slotCount() const;
+    int needCount() const;         // nodes needed for a full shape (excl. the base)
+    int readyCount() const;        // non-base nodes currently on the map
+    bool waiting() const { return readyCount() < needCount(); }
+    // expected tripwire pairs as node ids (0 = empty slot, still has coordinates in slotX/Y)
+    int expectedPairs(uint16_t* a, uint16_t* b, int max) const;
+    uint16_t occupant(int slot) const;  // 0 if empty
+    void touchNode(uint16_t id, uint16_t vbat, uint8_t hops, uint8_t flags, uint32_t nowMs,
+                   uint8_t nodeNum = 0, uint32_t joinSeq = 0);
 
     uint16_t baseId = 0;
+    LayoutShape shape = SHAPE_CIRCLE;
+    uint8_t circleN = 6;
+    uint8_t nSlots = 0;
+    int16_t slotX[kMaxNodes] = {}, slotY[kMaxNodes] = {};
     MapNode nodes[kMaxNodes];
     MapLink links[kMaxLinks];
     ContactEst contact;

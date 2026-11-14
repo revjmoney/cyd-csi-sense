@@ -17,6 +17,7 @@
 // The ping session and ESP-NOW setup are adapted from Espressif esp-csi (Apache-2.0),
 // see src/common/csi_radio.cpp and NOTICE.md.
 #include <Arduino.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 
@@ -204,9 +205,10 @@ static void txTask(void*) {
 
 static void printPerimStatus() {
     perim::NodeStats st = perim::nodeStats();
-    Serial.printf("[node] %s id=%04X group=%08X ch=%u hops=%s nbrs=%d vbat=%umV beacons=%u sum=%u relayed=%u "
-                  "rejected=%u csi=%u drop=%u%s\n",
-                  CSI_SENSE_VERSION, st.id, (unsigned)st.group, radioChannel(), st.hops == 0xff ? "?" : String(st.hops).c_str(),
+    Serial.printf("[node] %s %s n%u joinSeq=%u id=%04X group=%08X ch=%u hops=%s nbrs=%d vbat=%umV beacons=%u sum=%u "
+                  "relayed=%u rejected=%u csi=%u drop=%u%s\n",
+                  CSI_SENSE_VERSION, st.isMaster ? "MASTER" : "follower", st.nodeNum, (unsigned)st.joinSeq, st.id,
+                  (unsigned)st.group, radioChannel(), st.hops == 0xff ? "?" : String(st.hops).c_str(),
                   st.neighbors, st.vbatMv, (unsigned)st.beaconsTx, (unsigned)st.summariesTx, (unsigned)st.relayed,
                   (unsigned)st.rejected, (unsigned)st.csi, (unsigned)st.dropped, CFG_PERIM_LOW_POWER ? " LOWPOWER" : "");
     perim::LinkView lv[perim::kMaxNbr];
@@ -274,7 +276,29 @@ void setup() {
         nc.vbatDivider = CFG_NODE_VBAT_DIVIDER;
         nc.kSigma = CFG_PERIM_K;
         nc.group = CFG_PERIM_GROUP;
-        perim::nodeBegin(nc, nullptr, nullptr, onEspNow);
+        {
+            Preferences pr;
+            if (pr.begin("perimnode", true)) {
+                nc.nodeNum = pr.getUChar("num", 0);
+                nc.joinSeq = pr.getUInt("join", 0);
+                nc.displayOn = pr.getUChar("disp", 1) != 0;
+                pr.end();
+            }
+        }
+        auto ident = [](uint8_t num, uint32_t js) {
+            Preferences pr;
+            pr.begin("perimnode", false);
+            pr.putUChar("num", num);
+            pr.putUInt("join", js);
+            pr.end();
+        };
+        auto disp = [](bool on) {
+            Preferences pr;
+            pr.begin("perimnode", false);
+            pr.putUChar("disp", on ? 1 : 0);
+            pr.end();
+        };
+        perim::nodeBegin(nc, nullptr, nullptr, onEspNow, nullptr, disp, ident);
         printStatus();
         return;
     }

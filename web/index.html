@@ -35,7 +35,22 @@ footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top
 <section class="card"><h2>Presence</h2><div id="ct" class="contact"></div><div id="st" class="state">...</div>
 <div class="mono">motion <span id="ml"></span></div><div class="bar"><i id="mb"></i><b></b></div>
 <div class="mono" id="br">breathing --</div><div class="mono" id="zn">zone --</div><div class="warn" id="dw">baseline drift: rebaseline</div></section>
-<section class="card" id="pc" style="display:none"><h2>Perimeter map <small>link lines only, no range/bearing</small></h2><canvas id="pm" width="420" height="420"></canvas></section>
+<section class="card" id="pc" style="display:none"><h2>Perimeter map <small>link lines only, no range/bearing · auto positions are approximate</small></h2>
+<canvas id="pm" width="420" height="420"></canvas>
+<p id="pwait" class="dim"></p>
+<p>
+<select id="pshape"><option>triangle</option><option>square</option><option selected>circle</option><option>octagon</option></select>
+N <input id="pcn" type="number" min="3" max="16" value="6" style="width:3.5em;background:#000;color:var(--or);border:1px solid var(--or)">
+<button id="pset">Set shape</button>
+<button id="pauto">Auto-arrange</button>
+</p>
+<p>
+Theme <select id="ptheme"><option value="color">color</option><option value="retro">retro 1-bit</option></select>
+<button id="pthset">Set theme</button>
+Node screens <button id="pall">all on/off</button>
+</p>
+<div id="pslots" class="mono"></div>
+</section>
 <section class="card"><h2>Links</h2><div id="links" class="mono"></div></section>
 <section class="card"><h2>Motion, last 12 s</h2><canvas id="mh" width="600" height="160"></canvas></section>
 <section class="card"><h2>CSI amplitude <select id="wl"><option value="0">link 0</option><option value="1">link 1</option><option value="2">link 2</option></select></h2><canvas id="wf" width="520" height="200"></canvas></section>
@@ -90,10 +105,20 @@ if(n.id==P.base)c.fillRect(X(n.x)-5,X(n.y)-5,10,10);else{c.beginPath();c.arc(X(n
 c.fillStyle='#8c8c8c';c.fillText((n.id&255).toString(16).toUpperCase().padStart(2,'0')+(n.v?' '+(n.v/1000).toFixed(1)+'V':''),X(n.x),X(n.y)+16)});
 if(P.c.on){if(!lockT)lockT=Date.now();const a=Math.min(1,(Date.now()-lockT)/600),r=12+30*(1-a),x=X(P.c.x),y=X(P.c.y),k2=6;
 c.strokeStyle=RD;c.lineWidth=2;c.beginPath();[[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([sx,sy])=>{c.moveTo(x+sx*r,y+sy*(r-k2));c.lineTo(x+sx*r,y+sy*r);c.lineTo(x+sx*(r-k2),y+sy*r)});c.stroke();
-c.fillStyle=RD;if(a<1||(Date.now()/300|0)%2)c.fillText((a<1?'ACQUIRING':'LOCK')+' · CONTACT est.'+(P.c.t>0?' -> base':P.c.t<0?' away':''),x,y-r-6)}else lockT=0}catch(e){}}
+c.fillStyle=RD;if(a<1||(Date.now()/300|0)%2)c.fillText((a<1?'ACQUIRING':'LOCK')+' · CONTACT est.'+(P.c.t>0?' -> base':P.c.t<0?' away':''),x,y-r-6)}else lockT=0;
+if($('pwait'))$('pwait').textContent=(P.shape||'')+(P.waiting?(' · waiting for nodes '+P.ready+'/'+P.need):(' · '+P.ready+' nodes'))+' · auto positions are approximate';
+if($('pshape')&&P.shape)$('pshape').value=P.shape;
+if($('pcn')&&P.circleN)$('pcn').value=P.circleN;
+if($('ptheme')&&P.theme)$('ptheme').value=P.theme;
+if($('pslots')){$('pslots').innerHTML=(P.nodes||[]).map(n=>'<div data-id="'+n.id+'" data-slot="'+(n.slot==null?-1:n.slot)+'" data-scr="'+(n.scr?1:0)+'">n'+(n.num||'—')+' id '+n.id+' slot '+(n.locked?n.slot:(n.placed?'xy':'AUTO'))+' <button class="pslot">slot+</button> <button class="pscr">'+(n.scr?'screen on':'screen off')+'</button></div>').join('');$('pslots').onclick=e=>{const r=e.target.closest('div[data-id]');if(!r)return;const id=r.dataset.id;if(e.target.classList.contains('pslot'))fetch('/api/perim/slot?id='+id+'&slot='+(+r.dataset.slot+1),{method:'POST'});if(e.target.classList.contains('pscr'))fetch('/api/perim/display?id='+id+'&on='+(r.dataset.scr==='1'?'0':'1'),{method:'POST'});};}
+}catch(e){}}
 setInterval(perim,40);
 async function tick(){try{S=await j('/api/state');draw()}catch(e){}}
 setInterval(tick,500);setInterval(wave,200);tick();
 $('ma').onclick=()=>{if(confirm('Switch mode? The CYD and helper reboot.'))fetch('/api/mode?m='+$('ms').value,{method:'POST'})};
 $('rb').onclick=()=>fetch('/api/rebaseline',{method:'POST'});
+$('pset').onclick=()=>fetch('/api/perim/shape?s='+$('pshape').value+'&n='+$('pcn').value,{method:'POST'});
+$('pauto').onclick=()=>fetch('/api/perim/auto',{method:'POST'});
+$('pthset').onclick=()=>fetch('/api/perim/theme?t='+$('ptheme').value,{method:'POST'});
+$('pall').onclick=()=>{if(!PD)return;fetch('/api/perim/display?id=0&on='+(PD.screens?'0':'1'),{method:'POST'})};
 </script></body></html>

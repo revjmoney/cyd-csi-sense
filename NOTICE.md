@@ -56,6 +56,23 @@ Used as reference only (ideas and published parameters, no code copied):
   CYD support, by way of JMSCNC's own CYD-SINGLE-CELL-PET and axis-bbs `board.cpp`, which this file adapts.
   (Those JMSCNC repositories are by the same author, GPL-3.0.)
 
+
+## Other JMSCNC projects used here
+
+These are Jason's own repositories, also GPL-3.0-or-later with the same section 7(b) attribution term.
+Nothing from them is under a different license.
+
+- **LFD3K-SM** by Rev. J. Money / JMSCNC (https://github.com/revjmoney/lfd3k-sm). The 5x7 font
+  (`src/common/font5x7.h`, originally `firmware/src/font5x7.h`), the 1-bit drawing primitives, and the
+  CRT / Venetian-blinds / pixelate / glitch screen transitions in `src/common/bitbit.*` and the
+  perimeter CYD node / retro theme UI (`src/cyd/node_ui.*`) are adapted from `firmware/src/panel_render.c`
+  and `firmware/src/idle_show.c`. A modified version that shows Appropriate Legal Notices must also keep
+  "Based on LFD3K-SM by Rev. J. Money / jmscnc.com" as LFD3K-SM's own section 7(b) term requires.
+- **Axis Micro BBS** by Rev. J. Money / JMSCNC (https://github.com/revjmoney/axis-bbs). The amber-phosphor
+  plus animated scanline presentation of the 1-bit screens follows the look of the Axis CYD CRT sysop
+  screens (`src/platform/cyd/screen.*`, `ansi_screen.*`). The CYD panel/touch bring-up in `src/cyd/board.cpp`
+  was already adapted from Axis / CYD-SINGLE-CELL-PET, as noted above.
+
 ## Your home, your data
 
 CYD-CSI-SENSE senses radio reflections in a room. Use it only in a home or space you own or have permission to

@@ -4,6 +4,7 @@
 #include "perim_base.h"
 
 #include <Arduino.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <esp_wifi.h>
 
@@ -18,52 +19,161 @@ namespace app {
 static PerimMap* s_map;  // heap (~3 KB)
 static SemaphoreHandle_t s_mux;
 static bool s_active = false;
+static bool s_master = false;
 static uint16_t s_self;
 static uint32_t s_group;
+static LayoutShape s_shape = SHAPE_CIRCLE;
+static uint8_t s_circleN = 6;
+static UiTheme s_theme = THEME_COLOR;
+static bool s_dispAll = true;
+struct DispOverride { uint16_t id; uint8_t on; };
+static DispOverride s_dispOv[kMaxNodes];
+static int s_dispOvN = 0;
 
-struct SavedPos { uint16_t id; int16_t x, y; };
+struct SavedPos {  // layout v2
+    uint16_t id;
+    int16_t x, y;
+    int8_t slot;
+    uint8_t flags;  // bit0 placed, bit1 slotLocked
+};
 
-static void savePositions() {
-    SavedPos p[kMaxNodes];
-    int n = 0;
-    for (auto& m : s_map->nodes) if (m.used && m.placed) p[n++] = {m.id, m.x, m.y};
+static void saveLayout() {
     Preferences pr;
     pr.begin("perimpos", false);
+    pr.putUChar("ver", 2);
+    pr.putUChar("shape", (uint8_t)s_shape);
+    pr.putUChar("circN", s_circleN);
+    SavedPos p[kMaxNodes];
+    int n = 0;
+    if (s_map) {
+        for (auto& m : s_map->nodes)
+            if (m.used && (m.placed || m.slotLocked))
+                p[n++] = {m.id, m.x, m.y, m.slot, (uint8_t)((m.placed ? 1 : 0) | (m.slotLocked ? 2 : 0))};
+    }
     pr.putBytes("pos", p, n * sizeof(SavedPos));
     pr.end();
 }
 
-static void loadPositions() {
-    SavedPos p[kMaxNodes];
+static void saveUi() {
     Preferences pr;
-    pr.begin("perimpos", true);
+    pr.begin("cydui", false);
+    pr.putUChar("theme", (uint8_t)s_theme);
+    pr.putUChar("dispAll", s_dispAll ? 1 : 0);
+    pr.putBytes("dispOv", s_dispOv, s_dispOvN * sizeof(DispOverride));
+    pr.end();
+}
+
+static void loadUi() {
+    Preferences pr;
+    if (!pr.begin("cydui", true)) return;
+    s_theme = pr.getUChar("theme", 0) ? THEME_RETRO : THEME_COLOR;
+    s_dispAll = pr.getUChar("dispAll", 1) != 0;
+    s_dispOvN = (int)(pr.getBytes("dispOv", s_dispOv, sizeof(s_dispOv)) / sizeof(DispOverride));
+    pr.end();
+}
+
+static void loadIdentity(uint8_t& num, uint32_t& js) {
+    Preferences pr;
+    num = 0;
+    js = 0;
+    if (!pr.begin("perimnode", true)) return;
+    num = pr.getUChar("num", 0);
+    js = pr.getUInt("join", 0);
+    pr.end();
+}
+
+static void saveIdentity(uint8_t num, uint32_t js) {
+    Preferences pr;
+    pr.begin("perimnode", false);
+    pr.putUChar("num", num);
+    pr.putUInt("join", js);
+    pr.end();
+}
+
+static void loadLayout() {
+    Preferences pr;
+    if (!pr.begin("perimpos", true)) return;
+    uint8_t ver = pr.getUChar("ver", 1);
+    s_shape = (LayoutShape)pr.getUChar("shape", SHAPE_CIRCLE);
+    if (s_shape >= SHAPE_COUNT) s_shape = SHAPE_CIRCLE;
+    s_circleN = pr.getUChar("circN", 6);
+    if (s_circleN < 3) s_circleN = 3;
+    SavedPos p[kMaxNodes];
     size_t len = pr.getBytes("pos", p, sizeof(p));
     pr.end();
-    for (size_t i = 0; i < len / sizeof(SavedPos); i++) {
-        s_map->touchNode(p[i].id, 0, 0xff, 0, 0);  // known from last time: shown grey until heard
-        s_map->place(p[i].id, p[i].x, p[i].y);
+    if (!s_map) return;
+    s_map->setShape(s_shape, s_circleN);
+    if (ver >= 2) {
+        int n = (int)(len / sizeof(SavedPos));
+        for (int i = 0; i < n; i++) {
+            s_map->touchNode(p[i].id, 0, 0xff, 0, 0);
+            if (p[i].flags & 1) s_map->place(p[i].id, p[i].x, p[i].y);
+            if (p[i].flags & 2) s_map->assignSlot(p[i].id, p[i].slot);
+        }
+    } else {
+        // v1: {uint16 id, int16 x, y}
+        struct V1 { uint16_t id; int16_t x, y; };
+        const V1* v = (const V1*)p;
+        int n = (int)(len / sizeof(V1));
+        for (int i = 0; i < n; i++) {
+            s_map->touchNode(v[i].id, 0, 0xff, 0, 0);
+            s_map->place(v[i].id, v[i].x, v[i].y);
+        }
     }
 }
 
 static void onSummary(const PSummaryHead& h, const PEntry* e, uint32_t now) {
+    if (!s_master) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_map->ingest(h, e, now);
     xSemaphoreGive(s_mux);
 }
 
-static void onBeacon(const PBeacon& b, uint32_t now) {  // WiFi task: keep it short
+static void onBeacon(const PBeacon& b, uint32_t now) {
     if (xSemaphoreTake(s_mux, 0) != pdTRUE) return;
-    s_map->touchNode(b.h.src, b.vbatMv, b.hops, b.flags, now);
+    s_map->touchNode(b.h.src, b.vbatMv, b.hops, b.flags, now, b.nodeNum, b.joinSeq);
     xSemaphoreGive(s_mux);
+}
+
+static void onRole(bool master, uint8_t nodeNum, uint32_t joinSeq) {
+    s_master = master;
+    if (s_mux && s_map) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        if (master) s_map->reset(s_self);  // we are the map sink now
+        // re-apply saved layout on the fresh map
+        xSemaphoreGive(s_mux);
+        if (master) {
+            xSemaphoreTake(s_mux, portMAX_DELAY);
+            loadLayout();  // uses s_map
+            xSemaphoreGive(s_mux);
+        }
+    }
+    Serial.printf("[cyd] perimeter %s  node %u  joinSeq %u\n", master ? "MASTER" : "follower", nodeNum,
+                  (unsigned)joinSeq);
+    if (master) {
+        MDNS.end();
+        if (MDNS.begin("cyd-csi")) MDNS.addService("http", "tcp", 80);
+    } else {
+        MDNS.end();
+    }
+}
+
+static void onIdent(uint8_t nodeNum, uint32_t joinSeq) { saveIdentity(nodeNum, joinSeq); }
+
+static void onDisp(bool on) {
+    // only used if this CYD is a follower node; the UI reads nodeDisplayOn()
+    (void)on;
 }
 
 static void mapTask(void*) {
     TickType_t last = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
+        if (!s_master) continue;
         uint32_t now = millis();
         xSemaphoreTake(s_mux, portMAX_DELAY);
-        s_map->touchNode(s_self, 0, 0, PF_BASE, now);
+        s_map->touchNode(s_self, 0, 0, PF_BASE | PF_HAS_DISPLAY | (s_dispAll ? PF_DISP_ON : 0), now,
+                         nodeNumber(), nodeJoinSeq());
         s_map->update(now);
         xSemaphoreGive(s_mux);
     }
@@ -76,21 +186,30 @@ void perimBegin() {
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     s_self = nodeIdFromMac(mac);
     s_map->reset(s_self);
-    loadPositions();
+    loadUi();
+    loadLayout();
+    uint8_t num = 0;
+    uint32_t js = 0;
+    loadIdentity(num, js);
     NodeConfig nc;
-    nc.isBase = true;
+    nc.isBase = false;
     nc.channel = CFG_PERIM_CHANNEL;
     nc.beaconHz = CFG_PERIM_BEACON_HZ;
-    nc.lowPower = false;  // the base has a screen to run anyway
+    nc.lowPower = false;
     nc.kSigma = CFG_PERIM_K;
     nc.group = CFG_PERIM_GROUP;
-    nodeBegin(nc, onSummary, onBeacon, nullptr);
+    nc.nodeNum = num;
+    nc.joinSeq = js;
+    nc.hasDisplay = true;
+    nc.displayOn = s_dispAll;
+    nodeBegin(nc, onSummary, onBeacon, nullptr, onRole, onDisp, onIdent);
     s_group = nodeStats().group;
     xTaskCreatePinnedToCore(mapTask, "pmap", 4096, nullptr, 4, nullptr, 1);
     s_active = true;
 }
 
 bool perimActive() { return s_active; }
+bool perimIsMaster() { return s_master; }
 
 void perimCopy(PerimMap& out) {
     if (!s_active) return;
@@ -102,19 +221,83 @@ void perimCopy(PerimMap& out) {
 void perimPlace(uint16_t id, int x, int y) {
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_map->place(id, x, y);
-    savePositions();
+    saveLayout();
     xSemaphoreGive(s_mux);
 }
 
-void perimRingLayout() {
+void perimAssignSlot(uint16_t id, int slot) {
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_map->unplaceAll();
-    savePositions();
+    s_map->assignSlot(id, slot);
+    s_map->layout();
+    saveLayout();
     xSemaphoreGive(s_mux);
 }
+
+void perimSetShape(LayoutShape s, int circleN) {
+    s_shape = s;
+    if (circleN > 0) s_circleN = (uint8_t)(circleN < 3 ? 3 : circleN > 23 ? 23 : circleN);
+    if (s_active && s_mux) {
+        xSemaphoreTake(s_mux, portMAX_DELAY);
+        s_map->setShape(s, s_circleN);
+        s_map->layout();
+        saveLayout();
+        xSemaphoreGive(s_mux);
+    } else {
+        Preferences pr;
+        pr.begin("perimpos", false);
+        pr.putUChar("ver", 2);
+        pr.putUChar("shape", (uint8_t)s_shape);
+        pr.putUChar("circN", s_circleN);
+        pr.end();
+    }
+}
+
+LayoutShape perimShape() { return s_shape; }
+int perimCircleN() { return s_circleN; }
+
+void perimAutoLayout() {
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->clearSlots();
+    s_map->layout();
+    saveLayout();
+    xSemaphoreGive(s_mux);
+}
+void perimRingLayout() { perimAutoLayout(); }
 
 void perimRebaseline() { nodeRebaseline(); }
 uint16_t perimSelfId() { return s_self; }
 uint32_t perimGroupId() { return s_group; }
+uint8_t perimNodeNum() { return nodeNumber(); }
+uint32_t perimJoinSeq() { return nodeJoinSeq(); }
+uint16_t perimMasterId() { return nodeMasterId(); }
+
+void perimSetTheme(UiTheme t) {
+    s_theme = t;
+    saveUi();
+}
+UiTheme perimTheme() { return s_theme; }
+
+void perimSetDisplays(uint16_t target, bool on) {
+    if (target == 0) {
+        s_dispAll = on;
+        s_dispOvN = 0;  // a global command clears overrides
+    } else {
+        int i = 0;
+        for (; i < s_dispOvN; i++)
+            if (s_dispOv[i].id == target) break;
+        if (i == s_dispOvN && s_dispOvN < kMaxNodes) s_dispOvN++;
+        if (i < s_dispOvN) s_dispOv[i] = {target, (uint8_t)(on ? 1 : 0)};
+    }
+    saveUi();
+    if (s_active) nodeSendDisplay(target, on);
+}
+
+bool perimDisplaysOn() { return s_dispAll; }
+
+bool perimNodeDisplayOn(uint16_t id) {
+    for (int i = 0; i < s_dispOvN; i++)
+        if (s_dispOv[i].id == id) return s_dispOv[i].on != 0;
+    return s_dispAll;
+}
 
 }  // namespace app

@@ -142,6 +142,208 @@ static void testMapContact() {
     CHECK(!m.contact.active);
 }
 
+
+static void testShapes() {
+    int16_t x[8], y[8];
+    CHECK(shapeSlotCount(SHAPE_TRIANGLE, 6) == 3);
+    CHECK(shapeSlotCount(SHAPE_SQUARE, 6) == 4);
+    CHECK(shapeSlotCount(SHAPE_OCTAGON, 6) == 8);
+    CHECK(shapeSlotCount(SHAPE_CIRCLE, 6) == 6);
+    CHECK(shapeNeedCount(SHAPE_TRIANGLE, 99) == 3);
+    CHECK(shapeFromName("square") == SHAPE_SQUARE);
+    CHECK(shapeFromName("ring") == SHAPE_CIRCLE);
+    for (int i = 0; i < 3; i++) shapeSlotXY(SHAPE_TRIANGLE, 3, i, &x[i], &y[i]);
+    // slot 0 at the top (smaller y in screen coords)
+    CHECK(y[0] < y[1] && y[0] < y[2]);
+    CHECK(x[1] > x[2]);  // slot 1 is the right-hand vertex
+    uint8_t a[32], b[32];
+    int n = shapeExpectedPairs(SHAPE_TRIANGLE, 3, a, b, 32);
+    CHECK(n == 3);  // three edges
+    n = shapeExpectedPairs(SHAPE_SQUARE, 4, a, b, 32);
+    CHECK(n == 6);  // 4 edges + 2 diagonals
+    n = shapeExpectedPairs(SHAPE_OCTAGON, 8, a, b, 32);
+    CHECK(n == 20);  // 8 edges + 4 diameters + 8 skip-1
+}
+
+static void testRingOrder() {
+    uint16_t ids[4] = {10, 20, 30, 40};
+    int8_t rssi[16];
+    for (int i = 0; i < 16; i++) rssi[i] = -100;
+    for (int i = 0; i < 4; i++) rssi[i * 4 + i] = 0;
+    // strong ring 10-30-20-40-10, weak diagonals
+    auto set = [&](uint16_t a, uint16_t b, int8_t r) {
+        int ia = -1, ib = -1;
+        for (int i = 0; i < 4; i++) { if (ids[i] == a) ia = i; if (ids[i] == b) ib = i; }
+        rssi[ia * 4 + ib] = r;
+        rssi[ib * 4 + ia] = r;
+    };
+    set(10, 30, -40);
+    set(30, 20, -42);
+    set(20, 40, -41);
+    set(40, 10, -43);
+    set(10, 20, -80);
+    set(30, 40, -80);
+    uint16_t order[4];
+    CHECK(ringOrderFromRssi(ids, rssi, 4, order) == 4);
+    printf("ring order: %u %u %u %u\n", order[0], order[1], order[2], order[3]);
+    CHECK(order[0] == 10);
+    // after orientation, the ring is 10-30-20-40 (next hop from 10 is 30, not 40,
+    // because 30 < 40? wait we flip so order[1] < order[n-1], 30 vs 40, so 10-30-20-40)
+    CHECK(order[1] == 30 && order[2] == 20 && order[3] == 40);
+
+    // no RSSI: id / MAC order
+    int8_t none[16];
+    for (int i = 0; i < 16; i++) none[i] = -100;
+    uint16_t scramble[4] = {40, 10, 30, 20};
+    CHECK(ringOrderFromRssi(scramble, none, 4, order) == 4);
+    CHECK(order[0] == 10 && order[1] == 20 && order[2] == 30 && order[3] == 40);
+}
+
+static void testAutoArrange() {
+    PerimMap m;
+    m.reset(1);
+    m.setShape(SHAPE_SQUARE);
+    uint32_t t = 1000;
+    uint16_t ids[4] = {10, 20, 30, 40};
+    for (int i = 0; i < 4; i++) m.touchNode(ids[i], 3900, 1, 0, t);
+    // RSSI ring 10-30-20-40
+    auto send = [&](uint16_t a, uint16_t b, int8_t r) {
+        PSummaryHead h = {};
+        h.orig = a;
+        h.n = 1;
+        PEntry e = {b, qScore(0.2f), r};
+        m.ingest(h, &e, t);
+    };
+    send(10, 30, -40);
+    send(30, 20, -42);
+    send(20, 40, -41);
+    send(40, 10, -43);
+    m.layout();
+    CHECK(m.needCount() == 4);
+    CHECK(m.readyCount() == 4);
+    CHECK(!m.waiting());
+    // four vertices of an axis-aligned square; auto order starts at 10
+    int i10 = m.findNode(10), i30 = m.findNode(30);
+    CHECK(i10 >= 0 && m.nodes[i10].slot == 0);
+    CHECK(i30 >= 0 && m.nodes[i30].slot == 1);
+    // manual slot overrides auto
+    m.assignSlot(40, 0);
+    m.layout();
+    int i40 = m.findNode(40);
+    CHECK(i40 >= 0 && m.nodes[i40].slot == 0 && m.nodes[i40].slotLocked);
+    CHECK(m.nodes[i10].slot != 0);  // 10 was bumped off slot 0
+
+    // partial triangle
+    PerimMap p;
+    p.reset(1);
+    p.setShape(SHAPE_TRIANGLE);
+    p.touchNode(10, 0, 1, 0, t);
+    p.touchNode(20, 0, 1, 0, t);
+    p.layout();
+    CHECK(p.waiting());
+    CHECK(p.readyCount() == 2 && p.needCount() == 3);
+    CHECK(p.nodes[p.findNode(10)].slot >= 0);
+    // empty third slot still has coordinates
+    CHECK(p.nSlots == 3);
+}
+
+static void macSet(uint8_t* m, uint8_t last) {
+    m[0] = 0xAA; m[1] = 0xBB; m[2] = 0xCC; m[3] = 0xDD; m[4] = 0x00; m[5] = last;
+}
+
+static void testElection() {
+    ClusterElect a, b, c;
+    uint8_t ma[6], mb[6], mc[6];
+    macSet(ma, 1); macSet(mb, 2); macSet(mc, 3);
+    a.setSelf(0x0001, ma, 0, 0, 0);
+    b.setSelf(0x0002, mb, 0, 0, 0);
+    c.setSelf(0x0003, mc, 0, 0, 0);
+    a.setListenUntil(4000);
+    b.setListenUntil(4000);
+    c.setListenUntil(4000);
+    // during listen, no one is master yet
+    a.tick(1000);
+    CHECK(!a.isMaster());
+    // after listen, alone: lowest MAC (a) becomes node 1 / master
+    a.tick(5000);
+    CHECK(a.isMaster() && a.selfNum() == 1 && a.selfJoinSeq() == 1);
+
+    // b hears a (master) and does not take over
+    Announce aa = a.self;
+    aa.flags = a.self.flags;
+    b.hear(aa, 5100);
+    b.tick(5100);
+    CHECK(!b.isMaster());
+    CHECK(b.masterId() == 0x0001);
+    // master assigns b
+    uint32_t js = 0;
+    uint8_t num = a.assignNext(0x0002, mb, &js);
+    CHECK(num == 2 && js == 2);
+    b.applyAssign(num, js);
+    CHECK(b.selfNum() == 2 && b.selfJoinSeq() == 2);
+
+    // MAC tie-break: two unassigned nodes, no joinSeq; after listen the lower MAC wins
+    ClusterElect x, y;
+    uint8_t mx[6], my[6];
+    macSet(mx, 9); macSet(my, 8);  // y has lower MAC
+    x.setSelf(0x1009, mx, 0, 0, 0);
+    y.setSelf(0x1008, my, 0, 0, 0);
+    x.setListenUntil(100);
+    y.setListenUntil(100);
+    Announce ay = y.self;
+    x.hear(ay, 50);
+    Announce ax = x.self;
+    y.hear(ax, 50);
+    x.tick(200);
+    y.tick(200);
+    CHECK(!x.isMaster());
+    CHECK(y.isMaster());  // lower MAC
+
+    // failover: master a disappears, b (joinSeq 2) becomes master
+    ClusterElect f;
+    uint8_t mf[6];
+    macSet(mf, 2);
+    f.setSelf(0x0002, mf, 2, 2, 0);
+    f.setListenUntil(0);
+    Announce master = {};
+    master.used = true;
+    master.id = 0x0001;
+    macSet(master.mac, 1);
+    master.nodeNum = 1;
+    master.joinSeq = 1;
+    master.flags = PF_BASE;
+    f.hear(master, 1000);
+    f.tick(1000);
+    CHECK(!f.isMaster());
+    // master silent for kElectFailMs
+    f.tick(1000 + kElectFailMs + 10);
+    CHECK(f.isMaster());
+    printf("failover: b is master after a went silent\n");
+
+    // original master returns and reclaims after kElectReclaimMs
+    ClusterElect orig;
+    uint8_t mo[6];
+    macSet(mo, 1);
+    orig.setSelf(0x0001, mo, 1, 1, 0);
+    orig.setListenUntil(0);
+    Announce fb = f.self;
+    fb.flags = (uint8_t)(fb.flags | PF_BASE);
+    orig.hear(fb, 20000);
+    orig.tick(20000);
+    // orig has lower joinSeq, so it should become (or already be) the best and take master
+    // (self is best, so it becomes master immediately after listenUntil=0)
+    CHECK(orig.isMaster());
+    // f hears orig and yields after reclaim window
+    Announce oc = orig.self;
+    oc.flags = (uint8_t)(oc.flags | PF_BASE);
+    f.hear(oc, 20000);
+    f.tick(20000);
+    f.tick(20000 + kElectReclaimMs);
+    CHECK(!f.isMaster());
+    CHECK(f.masterId() == 0x0001);
+    printf("reclaim: original master took over again\n");
+}
+
 int main() {
     srand(7);
     testSipHash();
@@ -151,6 +353,10 @@ int main() {
     testNeighbors();
     testLinkScore();
     testMapContact();
+    testShapes();
+    testRingOrder();
+    testAutoArrange();
+    testElection();
     if (fails) { printf("\n%d perimeter test(s) FAILED\n", fails); return 1; }
     printf("\nall perimeter tests passed\n");
     return 0;

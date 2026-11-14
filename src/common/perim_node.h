@@ -22,15 +22,23 @@ struct NodeConfig {
     float vbatDivider = 2.0f;  // resistor divider ratio
     float kSigma = 3.0f;       // per-link threshold (log-sd units)
     const char* group = "";
+    uint8_t nodeNum = 0;     // 0 = unassigned; persisted
+    uint32_t joinSeq = 0;    // 0 = unassigned; persisted
+    bool hasDisplay = false;
+    bool displayOn = true;
 };
 
 using SummarySink = void (*)(const PSummaryHead& h, const PEntry* e, uint32_t nowMs);
 using BeaconSink = void (*)(const PBeacon& b, uint32_t nowMs);
 using OtherEspNow = void (*)(const uint8_t* mac, const uint8_t* data, int len);
+using RoleSink = void (*)(bool isMaster, uint8_t nodeNum, uint32_t joinSeq);
+using DispSink = void (*)(bool on);
+using IdentSink = void (*)(uint8_t nodeNum, uint32_t joinSeq);  // persist numbering
 
 // Brings up promiscuous CSI + ESP-NOW on cfg.channel (WiFi must already be in STA or AP_STA
-// mode on that channel). The base gets every summary (its own included) through onSummary.
-void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon, OtherEspNow other);
+// mode on that channel). The master/base gets every summary (its own included) through onSummary.
+void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon, OtherEspNow other,
+               RoleSink onRole = nullptr, DispSink onDisp = nullptr, IdentSink onIdent = nullptr);
 
 struct NodeStats {
     uint16_t id;
@@ -39,6 +47,9 @@ struct NodeStats {
     int neighbors;
     uint16_t vbatMv;
     uint32_t beaconsTx, summariesTx, relayed, rejected, csi, dropped;
+    uint8_t nodeNum;
+    uint32_t joinSeq;
+    bool isMaster, displayOn, hasDisplay;
 };
 NodeStats nodeStats();
 // copies the neighbour table plus each link's score / rate (for status output and the UI)
@@ -46,6 +57,14 @@ struct LinkView { uint16_t id; float score, rssi, rate; bool calibrated; uint8_t
 int nodeLinks(LinkView* out, int max);
 void nodeRebaseline();
 uint16_t readVbatMv(int pin, float divider);
+bool nodeIsMaster();
+uint8_t nodeNumber();
+uint32_t nodeJoinSeq();
+uint16_t nodeMasterId();
+bool nodeDisplayOn();
+void nodeSetDisplay(bool on);                 // local, persisted by DispSink
+void nodeSendDisplay(uint16_t target, bool on);  // 0 = all nodes; master broadcasts PC_DISP
+const ClusterElect& nodeElect();
 
 }  // namespace perim
 }  // namespace csi

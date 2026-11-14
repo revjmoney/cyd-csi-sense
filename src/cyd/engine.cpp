@@ -470,8 +470,12 @@ static void radioUp() {
     esp_wifi_set_ps(WIFI_PS_NONE);
     if (!macIsZero(S.apBssid) && S.mode != MODE_STANDALONE) { setVol(s_apMac, S.apBssid); s_haveAp = true; }
     if (!macIsZero(S.helperMac)) { setVol(s_helperMac, S.helperMac); s_haveHelper = true; }
-    MDNS.begin("cyd-csi");
-    MDNS.addService("http", "tcp", 80);
+    // In PERIMETER only the elected master advertises cyd-csi.local (avoids a clash
+    // when more than one CYD is on the same group).
+    if (S.mode != MODE_PERIMETER) {
+        MDNS.begin("cyd-csi");
+        MDNS.addService("http", "tcp", 80);
+    }
 }
 
 // PERIMETER: the base runs the perimeter node + map; this task feeds the shared Snapshot
@@ -519,6 +523,9 @@ static void perimSnapTask(void*) {
 
 void engineBegin() {
     settingsLoad(S);
+#ifdef CSI_CYD_NODE
+    S.mode = MODE_PERIMETER;
+#endif
     s_bootMode = S.mode;
     if (S.mode == MODE_PERIMETER) {
         S.channel = CFG_PERIM_CHANNEL;
@@ -598,7 +605,33 @@ void engineSerialCommand(const char* line) {
     else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; S.channel = v == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : v == MODE_PERIMETER ? CFG_PERIM_CHANNEL : S.channel; settingsApplyRestart(); }
     else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsApplyRestart(); }
     else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); zonesClear(); ESP.restart(); }
-    else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | factory");
+    else if (!strncmp(line, "shape ", 6)) {
+        perim::LayoutShape sh = perim::shapeFromName(line + 6);
+        perimSetShape(sh, perimCircleN());
+        Serial.printf("# shape %s\n", perim::shapeName(sh));
+    } else if (sscanf(line, "circlen %d", &v) == 1 && v >= 3 && v <= 23) {
+        perimSetShape(perimShape(), v);
+    } else if (!strcmp(line, "auto") || !strcmp(line, "ring")) {
+        if (perimActive()) perimAutoLayout();
+    } else {
+        unsigned id, sl, x, y;
+        char mac[24];
+        if (sscanf(line, "slot %x %u", &id, &sl) == 2) perimAssignSlot((uint16_t)id, (int)sl);
+        else if (sscanf(line, "unslot %x", &id) == 1) perimAssignSlot((uint16_t)id, -1);
+        else if (sscanf(line, "slotmac %23s %u", mac, &sl) == 2) {
+            uint8_t m[6];
+            if (parseMac(mac, m)) perimAssignSlot(perim::nodeIdFromMac(m), (int)sl);
+        } else if (sscanf(line, "place %x %u %u", &id, &x, &y) == 3) perimPlace((uint16_t)id, (int)x, (int)y);
+        else if (!strcmp(line, "theme color")) perimSetTheme(THEME_COLOR);
+        else if (!strcmp(line, "theme retro")) perimSetTheme(THEME_RETRO);
+        else if (!strcmp(line, "display all on")) perimSetDisplays(0, true);
+        else if (!strcmp(line, "display all off")) perimSetDisplays(0, false);
+        else if (sscanf(line, "display %x %d", &id, &v) == 2) perimSetDisplays((uint16_t)id, v != 0);
+        else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | "
+                            "shape triangle|square|circle|octagon | circlen N | slot <idhex> N | unslot <idhex> | "
+                            "slotmac aa:bb:cc:dd:ee:ff N | auto | theme color|retro | display all on|off | "
+                            "display <idhex> 0|1 | factory");
+    }
 }
 
 }  // namespace app

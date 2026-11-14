@@ -14,7 +14,9 @@
 #include "board.h"
 #include "engine.h"
 #include "perim_base.h"
+#include "node_ui.h"
 #include "perimeter.h"
+#include "perim_node.h"
 
 using namespace csi;
 
@@ -54,7 +56,7 @@ static constexpr int kMapX = 4, kMapY = kTabH + 20, kMapW = 228, kMapH = 240 - k
 static uint32_t s_clrArmMs = 0;
 
 // setup / scan
-static bool s_scanOpen = false;
+static bool s_scanOpen, s_slotsOpen = false;
 static ApSeen s_aps[12];
 static int s_apN = 0;
 
@@ -381,6 +383,30 @@ static void drawSetup(const app::Snapshot& s) {
         button(240, 214, 76, 24, "CANCEL", RED);
         return;
     }
+    if (s_slotsOpen) {
+        tft.setTextColor(AMBER);
+        tft.setFont(&fonts::Font0);
+        snprintf(b, sizeof(b), "%s  auto pos. approx.  tap a row to cycle slot", perim::shapeName(app::perimShape()));
+        tft.drawString(b, 6, kTabH + 22);
+        static perim::PerimMap pm;
+        if (app::perimActive()) app::perimCopy(pm);
+        int rowi = 0;
+        for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
+            if (!pm.nodes[i].used) continue;
+            const perim::MapNode& n = pm.nodes[i];
+            int yy = kTabH + 36 + rowi * 22;
+            char slot[12];
+            if (n.placed) snprintf(slot, sizeof(slot), "freeform");
+            else if (n.slotLocked) snprintf(slot, sizeof(slot), "slot %d", n.slot);
+            else snprintf(slot, sizeof(slot), "AUTO");
+            snprintf(b, sizeof(b), "n%u  %04X  %s", n.nodeNum, n.id, slot);
+            button(4, yy, 312, 20, b, n.slotLocked || n.placed ? AMBER : TEXT);
+            rowi++;
+        }
+        button(4, 214, 90, 24, "AUTO", GREY);
+        button(240, 214, 76, 24, "DONE", AMBER);
+        return;
+    }
     int y = kTabH + 22;
     auto row = [&](const char* label, const char* val, int yy) {
         tft.setTextColor(DIM);
@@ -392,19 +418,39 @@ static void drawSetup(const app::Snapshot& s) {
         tft.drawString(val, 170, yy + 12);
         button(226, yy, 30, 24, ">");
     };
+    bool perim = S.mode == MODE_PERIMETER;
     row("MODE", modeName(S.mode), y);
     snprintf(b, sizeof(b), "%u", S.channel);
     row("CHANNEL", b, y + 28);
-    snprintf(b, sizeof(b), "%.1f", S.kMove);
-    row("k MOVE", b, y + 56);
-    snprintf(b, sizeof(b), "%.1f", S.kStill);
-    row("k STILL", b, y + 84);
-    tft.setTextColor(DIM);
-    tft.setTextDatum(textdatum_t::middle_left);
-    tft.drawString("AP", 6, y + 124);
-    tft.setTextColor(macIsZero(S.apBssid) ? RED : TEXT);
-    tft.drawString(macIsZero(S.apBssid) ? "not set" : "set", 84, y + 124);
-    button(140, y + 112, 64, 24, "SCAN");
+    if (perim) {
+        char sh[20];
+        if (app::perimShape() == perim::SHAPE_CIRCLE)
+            snprintf(sh, sizeof(sh), "circle %d", app::perimCircleN());
+        else snprintf(sh, sizeof(sh), "%s", perim::shapeName(app::perimShape()));
+        row("SHAPE", sh, y + 56);
+        row("THEME", app::perimTheme() == app::THEME_RETRO ? "RETRO 1-BIT" : "COLOR", y + 84);
+        tft.setTextColor(DIM);
+        tft.setTextDatum(textdatum_t::middle_left);
+        tft.setFont(&fonts::Font2);
+        button(4, y + 112, 100, 24, app::perimDisplaysOn() ? "SCREENS ON" : "SCREENS OFF",
+               app::perimDisplaysOn() ? AMBER : GREY, app::perimDisplaysOn());
+        button(110, y + 112, 64, 24, "SLOTS", AMBER);
+        if (app::perimShape() == perim::SHAPE_CIRCLE) {
+            button(180, y + 112, 36, 24, "N-");
+            button(220, y + 112, 36, 24, "N+");
+        }
+    } else {
+        snprintf(b, sizeof(b), "%.1f", S.kMove);
+        row("k MOVE", b, y + 56);
+        snprintf(b, sizeof(b), "%.1f", S.kStill);
+        row("k STILL", b, y + 84);
+        tft.setTextColor(DIM);
+        tft.setTextDatum(textdatum_t::middle_left);
+        tft.drawString("AP", 6, y + 124);
+        tft.setTextColor(macIsZero(S.apBssid) ? RED : TEXT);
+        tft.drawString(macIsZero(S.apBssid) ? "not set" : "set", 84, y + 124);
+        button(140, y + 112, 64, 24, "SCAN");
+    }
     button(262, y, 54, 52, "APPLY", GOLD);
     button(262, y + 56, 54, 52, "ABOUT");
     const char* csv[] = {"CSV off", "CSV feat", "CSV raw"};
@@ -438,18 +484,58 @@ static void touchSetup(int x, int y) {
         }
         return;
     }
+    if (s_slotsOpen) {
+        if (hit(x, y, 240, 214, 76, 24)) { s_slotsOpen = false; s_full = true; return; }
+        if (hit(x, y, 4, 214, 90, 24)) { app::perimAutoLayout(); s_full = true; return; }
+        if (app::perimActive()) {
+            static perim::PerimMap pm;
+            app::perimCopy(pm);
+            int rowi = 0, ns = pm.slotCount();
+            for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
+                if (!pm.nodes[i].used) continue;
+                if (hit(x, y, 4, kTabH + 36 + rowi * 22, 312, 20)) {
+                    const perim::MapNode& n = pm.nodes[i];
+                    int next = n.slotLocked ? n.slot + 1 : 0;
+                    if (next >= ns) app::perimAssignSlot(n.id, -1);
+                    else app::perimAssignSlot(n.id, next);
+                    break;
+                }
+                rowi++;
+            }
+        }
+        s_full = true;
+        return;
+    }
     int y0 = kTabH + 22;
     if (s_pendMode == 255) { s_pendMode = S.mode; s_pendChan = S.channel; }
     bool live = false;
+    bool perim = S.mode == MODE_PERIMETER;
     if (hit(x, y, 84, y0, 30, 24)) { S.mode = (S.mode + MODE_COUNT - 1) % MODE_COUNT; }
     else if (hit(x, y, 226, y0, 30, 24)) { S.mode = (S.mode + 1) % MODE_COUNT; }
     else if (hit(x, y, 84, y0 + 28, 30, 24)) { S.channel = S.channel > 1 ? S.channel - 1 : 13; }
     else if (hit(x, y, 226, y0 + 28, 30, 24)) { S.channel = S.channel < 13 ? S.channel + 1 : 1; }
-    else if (hit(x, y, 84, y0 + 56, 30, 24)) { S.kMove = S.kMove > 1.5f ? S.kMove - 0.5f : 1.0f; live = true; }
-    else if (hit(x, y, 226, y0 + 56, 30, 24)) { S.kMove = S.kMove < 12 ? S.kMove + 0.5f : 12; live = true; }
-    else if (hit(x, y, 84, y0 + 84, 30, 24)) { S.kStill = S.kStill > 1.0f ? S.kStill - 0.5f : 0.5f; live = true; }
-    else if (hit(x, y, 226, y0 + 84, 30, 24)) { S.kStill = S.kStill < 10 ? S.kStill + 0.5f : 10; live = true; }
-    else if (hit(x, y, 140, y0 + 112, 64, 24)) {
+    else if (perim && (hit(x, y, 84, y0 + 56, 30, 24) || hit(x, y, 226, y0 + 56, 30, 24))) {
+        int dir = hit(x, y, 226, y0 + 56, 30, 24) ? 1 : -1;
+        int sh = ((int)app::perimShape() + dir + perim::SHAPE_COUNT) % perim::SHAPE_COUNT;
+        app::perimSetShape((perim::LayoutShape)sh, app::perimCircleN());
+    } else if (perim && (hit(x, y, 84, y0 + 84, 30, 24) || hit(x, y, 226, y0 + 84, 30, 24))) {
+        app::UiTheme next = app::perimTheme() == app::THEME_COLOR ? app::THEME_RETRO : app::THEME_COLOR;
+        retroCapture();
+        app::perimSetTheme(next);
+        retroPresent(csi::bitbit::BT_CRT);
+    } else if (perim && hit(x, y, 4, y0 + 112, 100, 24)) {
+        app::perimSetDisplays(0, !app::perimDisplaysOn());
+    } else if (perim && hit(x, y, 110, y0 + 112, 64, 24)) {
+        s_slotsOpen = true;
+    } else if (perim && app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 180, y0 + 112, 36, 24)) {
+        app::perimSetShape(perim::SHAPE_CIRCLE, app::perimCircleN() > 3 ? app::perimCircleN() - 1 : 3);
+    } else if (perim && app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 220, y0 + 112, 36, 24)) {
+        app::perimSetShape(perim::SHAPE_CIRCLE, app::perimCircleN() < 16 ? app::perimCircleN() + 1 : 16);
+    } else if (!perim && hit(x, y, 84, y0 + 56, 30, 24)) { S.kMove = S.kMove > 1.5f ? S.kMove - 0.5f : 1.0f; live = true; }
+    else if (!perim && hit(x, y, 226, y0 + 56, 30, 24)) { S.kMove = S.kMove < 12 ? S.kMove + 0.5f : 12; live = true; }
+    else if (!perim && hit(x, y, 84, y0 + 84, 30, 24)) { S.kStill = S.kStill > 1.0f ? S.kStill - 0.5f : 0.5f; live = true; }
+    else if (!perim && hit(x, y, 226, y0 + 84, 30, 24)) { S.kStill = S.kStill < 10 ? S.kStill + 0.5f : 10; live = true; }
+    else if (!perim && hit(x, y, 140, y0 + 112, 64, 24)) {
         tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
         tft.setTextColor(AMBER);
         tft.setTextDatum(textdatum_t::middle_center);
@@ -518,7 +604,7 @@ static void touchZones(int x, int y, const app::Snapshot& s) {
 
 // ---------- HUD ----------
 // Tactical map of every unit and link, black / orange / grey / red. In ROUTER / HOTSPOT /
-// STANDALONE it shows the AP, CYD and helper links; in PERIMETER the whole node ring. Links
+// STANDALONE it shows the AP, CYD and helper links; in PERIMETER the chosen shape (triangle, square, circle or octagon). Links
 // light amber -> orange -> red with their motion score; the contact marker is an estimate
 // from the disturbed link lines (crossings / midpoints). Link geometry only: no range, no
 // bearing. Drawn into a 4-bit palette sprite (20 KB, allocated only while HUD is open).
@@ -584,6 +670,27 @@ static void buildHud(const app::Snapshot& s) {
             float sc = L.score(now);
             h.l[h.nl++] = {(uint8_t)idx[a], (uint8_t)idx[b], sc};
             if (sc > 1) h.hot++;
+        }
+        // expected tripwire edges that have no measured score yet (grey)
+        uint16_t ea[perim::kMaxLinks], eb[perim::kMaxLinks];
+        int np = s_pm.expectedPairs(ea, eb, perim::kMaxLinks);
+        for (int i = 0; i < np && h.nl < perim::kMaxLinks; i++) {
+            if (!ea[i] || !eb[i]) continue;
+            int ia = -1, ib = -1;
+            for (int k = 0; k < h.nn; k++) {
+                if (h.n[k].id == ea[i]) ia = k;
+                if (h.n[k].id == eb[i]) ib = k;
+            }
+            if (ia < 0 || ib < 0) continue;
+            bool have = false;
+            for (int k = 0; k < h.nl; k++)
+                if ((h.l[k].a == ia && h.l[k].b == ib) || (h.l[k].a == ib && h.l[k].b == ia)) have = true;
+            if (!have) h.l[h.nl++] = {(uint8_t)ia, (uint8_t)ib, 0.0f};
+        }
+        // empty shape slots (waiting for a node)
+        for (int s = 0; s < s_pm.nSlots && h.nn < perim::kMaxNodes; s++) {
+            if (s_pm.occupant(s)) continue;
+            h.n[h.nn++] = {s_pm.slotX[s], s_pm.slotY[s], 0, 3, false, 0, 0xff, nullptr};
         }
         const perim::ContactEst& c = s_pm.contact;
         h.contact = c.active;
@@ -728,11 +835,18 @@ static void drawHudMap() {
         }
         if (n.kind == 1) { s_hud.setColor(H_AMBER); s_hud.fillRect(x - 4, y - 4, 9, 9); }
         else if (n.kind == 2) { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillTriangle(x, y - 5, x - 5, y + 4, x + 5, y + 4); }
+        else if (n.kind == 3) { s_hud.setColor(H_GREY2); s_hud.drawCircle(x, y, 4); }
         else { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillCircle(x, y, 3); }
         if (sel || (s_hp == HP_PICK && (t / 300) & 1)) { s_hud.setColor(H_AMBER); s_hud.drawRect(x - 7, y - 7, 15, 15); }
         char lb[12];
         if (n.label) snprintf(lb, sizeof(lb), "%s", n.label);
-        else snprintf(lb, sizeof(lb), "%02X", n.id & 0xff);
+        else if (n.kind == 3) snprintf(lb, sizeof(lb), "--");
+        else {
+            int mi = s_pm.findNode(n.id);
+            uint8_t nn = (mi >= 0) ? s_pm.nodes[mi].nodeNum : 0;
+            if (nn) snprintf(lb, sizeof(lb), "%u/%02X", nn, n.id & 0xff);
+            else snprintf(lb, sizeof(lb), "%02X", n.id & 0xff);
+        }
         s_hud.setTextColor(n.alive ? H_GREY : H_GREY2);
         s_hud.drawString(lb, x, y + 7);
         if (n.vbat) {
@@ -829,11 +943,20 @@ static void drawHudPanel(const app::Snapshot& s) {
     tft.drawString("link lines only:", x, y + 56);
     tft.drawString("no range/bearing", x, y + 66);
     if (h.perimeter) {
-        snprintf(b, sizeof(b), "id %04X grp %04X", app::perimSelfId(), (unsigned)(app::perimGroupId() & 0xffff));
+        snprintf(b, sizeof(b), "%s", perim::shapeName(s_pm.shape));
         tft.drawString(b, x, y + 77);
+        if (s_pm.waiting()) {
+            tft.setTextColor(AMBER, BG);
+            snprintf(b, sizeof(b), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
+        } else {
+            snprintf(b, sizeof(b), "id %04X n%u", app::perimSelfId(), app::perimNodeNum());
+        }
+        tft.drawString(b, x, y + 87);
+        tft.setTextColor(GREY, BG);
+        tft.drawString("auto pos. approx.", x, y + 97);
         const char* pl = s_hp == HP_IDLE ? "PLACE" : s_hp == HP_PICK ? "PICK.." : "TAP MAP";
         button(x, 184, 56, 24, pl, s_hp == HP_IDLE ? AMBER : RED, s_hp != HP_IDLE);
-        button(x + 60, 184, 54, 24, "RING", GREY);
+        button(x + 60, 184, 54, 24, "AUTO", GREY);
         button(x, 212, 114, 24, "REBASELINE", AMBER);
     } else {
         button(x, 212, 114, 24, "REBASELINE", AMBER);
@@ -965,7 +1088,10 @@ static void spritesFor(Screen scr) {
     }
 }
 
-void begin() { s_full = true; }
+void begin() {
+    s_full = true;
+    nodeUiBegin();
+}
 
 void loop() {
     static uint32_t lastDraw = 0;
@@ -973,12 +1099,19 @@ void loop() {
     app::Snapshot s;
     app::engineSnapshot(s);
 
+    // A CYD that is a perimeter follower (or still electing) shows the 1-bit node screen.
+    if (s.mode == MODE_PERIMETER && app::perimActive() && !app::perimIsMaster()) {
+        nodeUiSetEnabled(csi::perim::nodeDisplayOn());
+        nodeUiLoop();
+        return;
+    }
+
     int tx, ty;
     bool down = boardTouch(tx, ty);
     if (down && !wasDown) {
         if (ty < kTabH) {
             int t = tx / (320 / SCR_COUNT);
-            if (t >= 0 && t < SCR_COUNT && t != s_scr) { s_scr = (Screen)t; s_zu = ZU_IDLE; s_scanOpen = false; s_hp = HP_IDLE; }
+            if (t >= 0 && t < SCR_COUNT && t != s_scr) { s_scr = (Screen)t; s_zu = ZU_IDLE; s_scanOpen = false; s_slotsOpen = false; s_hp = HP_IDLE; }
             s_full = true;
         } else if (s_scr == SCR_WAVE) {
             s_wfLink = (s_wfLink + 1) % kNumLinks;
@@ -994,13 +1127,53 @@ void loop() {
     lastDraw = millis();
     if (s_full) { spritesFor(s_scr); tft.fillScreen(BG); tabs(); }
     statusLine(s);
-    switch (s_scr) {
-        case SCR_HUD: drawHud(s); break;
-        case SCR_WAVE: drawWave(s); break;
-        case SCR_MOTION: drawMotion(s); break;
-        case SCR_ZONES: drawZones(s); break;
-        case SCR_SETUP: drawSetup(s); break;
-        default: break;
+    if (s.mode == MODE_PERIMETER && app::perimTheme() == app::THEME_RETRO && s_scr == SCR_HUD) {
+        drawHud(s);  // keep PLACE/AUTO hit targets in the same coordinates (color underlay)
+        // 1-bit overlay of the same map, phosphor + scanlines, still animated
+        using namespace csi::bitbit;
+        BitFb& f = retroFb();
+        retroClear();
+        fbFrame(f, 0, 0, 160, 120);
+        fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
+        if (s_pm.waiting()) {
+            char wt[24];
+            snprintf(wt, sizeof(wt), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
+            fbText(f, 2, 12, wt, 1, true);
+        } else {
+            fbText(f, 2, 12, perim::shapeName(s_pm.shape), 1, true);
+            fbText(f, 70, 12, "auto pos. approx.", 1, true);
+        }
+        auto X = [&](float u) { return 4 + (int)(u * 100 / perim::kMapSize); };
+        auto Y = [&](float u) { return 22 + (int)(u * 90 / perim::kMapSize); };
+        for (int i = 0; i < s_h.nl; i++) {
+            int x0 = X(s_h.n[s_h.l[i].a].x), y0 = Y(s_h.n[s_h.l[i].a].y);
+            int x1 = X(s_h.n[s_h.l[i].b].x), y1 = Y(s_h.n[s_h.l[i].b].y);
+            fbLine(f, x0, y0, x1, y1, true);
+        }
+        for (int i = 0; i < s_h.nn; i++) {
+            int x = X(s_h.n[i].x), y = Y(s_h.n[i].y);
+            if (s_h.n[i].kind == 1) fbFill(f, x - 2, y - 2, 5, 5, true);
+            else if (s_h.n[i].kind == 3) fbFrame(f, x - 2, y - 2, 5, 5);
+            else fbFill(f, x - 1, y - 1, 3, 3, true);
+        }
+        if (s_h.contact) {
+            int x = X(s_h.cx), y = Y(s_h.cy);
+            fbFrame(f, x - 6, y - 6, 13, 13);
+            if ((millis() / 200) & 1) fbText(f, x - 16, y - 14, "LOCK", 1, true);
+        }
+        retroMascot(f, 4 + (int)((millis() / 40) % 140), 112, millis());
+        if (retroBusy()) retroBlit();
+        else retroBlit();
+    } else {
+        switch (s_scr) {
+            case SCR_HUD: drawHud(s); break;
+            case SCR_WAVE: drawWave(s); break;
+            case SCR_MOTION: drawMotion(s); break;
+            case SCR_ZONES: drawZones(s); break;
+            case SCR_SETUP: drawSetup(s); break;
+            default: break;
+        }
+        if (retroBusy()) retroBlit();
     }
     s_full = false;
 }

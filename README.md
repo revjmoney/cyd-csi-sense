@@ -38,8 +38,9 @@ and turns them into:
   with kNN
 - a **HUD tab** (black / orange / grey / red, animated): every unit and link on a map, links lighting up
   amber to red when disturbed, and a **CONTACT** marker with a trail
-- **PERIMETER MODE:** any number of battery ESP32 nodes that auto-join each other and the CYD, measure every
-  link between them and relay per-link motion scores to the CYD's ring map (see below)
+- **PERIMETER MODE:** any number of battery ESP32 nodes (bare boards or extra CYDs) that auto-join, number
+  themselves, elect a master, measure every link between them and relay per-link motion scores to the master's
+  shape map — triangle, square, circle or octagon (see below)
 - a live **CSI waterfall**, a **touch UI** on the CYD, and a **web dashboard** at `http://cyd-csi.local`
 - **serial CSV** for offline work, with a Python tool to log, plot and test zone training
 
@@ -129,9 +130,31 @@ group key. Synthetic radio and CSI model: not measured data.*
   link lines: where two disturbed links cross, the weighted crossing point; otherwise the weighted centre of the
   disturbed links. A trail and arrow show the direction of travel; "-> BASE / AWAY" is that trail measured
   against the base's spot on the map.
-- **Layout:** by default the base is in the middle and the nodes go around a ring in neighbour order. For a real
-  map, open **HUD > PLACE**, tap a node, then tap where it really is (saved on the CYD). **RING** goes back to the
-  automatic layout. No GPS.
+- **Layout shapes:** pick a **triangle**, **square**, **circle** or **octagon** on **SETUP > SHAPE**, on the
+  dashboard, or with the `shape` serial command (saved on the CYD). The shape sets the slot positions on the map
+  and the expected tripwire lines (edges, plus useful diagonals or chords). The master CYD stays in the middle
+  unless you give it a slot.
+- **Auto-arrange:** when enough nodes have booted for the shape (3 for a triangle, 4 for a square, 8 for an
+  octagon, at least N for a circle) the map places them automatically from the pairwise RSSI neighbour graph
+  (nearest-neighbour ring order, falling back to MAC / id order). Positions from auto-arrange are
+  **approximate**. If too few nodes are up, the HUD shows **waiting for nodes x/N** and still draws a partial
+  layout. **AUTO** (was RING) clears manual spots and re-runs auto-arrange.
+- **Manual placement:** assign a node, by its node number, wire id or MAC, to a shape slot — **SETUP > SLOTS**,
+  the dashboard slot list, or `slot <idhex> N` / `slotmac aa:bb:cc:dd:ee:ff N`. Or use **HUD > PLACE** and tap
+  the map for a freeform x,y. Manual assignments override auto-arrange and are saved in NVS. No GPS.
+- **Node numbers and master:** each unit gives itself a stable number (node 1, 2, 3, …) the first time it
+  joins, saved in NVS. The first node to boot becomes the **master** (lowest join time; ties broken by MAC).
+  If the master disappears the remaining units elect a new one the same way; when the original comes back it
+  reclaims the role. The master is the map sink and, if it is a CYD, runs the HUD and `cyd-csi.local`. A
+  follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a 1-bit always-moving node screen
+  (number, links, neighbours, signal bars, uptime, a walking-bug mascot). When a tripwire trips it flashes
+  **TRIPPED / INTRUDER / ALERT!!!** with CRT / blinds / pixel / glitch transitions borrowed from LFD3K-SM.
+- **Node displays:** from the **master** CYD, **SETUP > SCREENS ON/OFF** (or the dashboard, or
+  `display all on|off`) broadcasts a display-on/off command over ESP-NOW, saved on each node. Per-node toggles
+  are on the dashboard slot list and `display <idhex> 0|1`.
+- **Master theme:** **SETUP > THEME** or the dashboard switches the master CYD between the full-colour HUD and
+  a 1-bit retro theme (same phosphor look as the node screen, still animated). The change uses a CRT power
+  transition; the choice is saved in NVS.
 - **Battery:** set `CFG_NODE_VBAT_PIN` (an ADC pin with a divider, e.g. GPIO35 + 2×100 kΩ, `CFG_NODE_VBAT_DIVIDER
   2.0`) and each node's voltage shows on the HUD (red under 3.4 V) and dashboard.
 - **Low power:** `CFG_PERIM_LOW_POWER 1` drops the CPU to 80 MHz, beacons to 2/s and summaries to 1/s, and turns
@@ -149,7 +172,7 @@ group key. Synthetic radio and CSI model: not measured data.*
   (ESP32-WROOM-32U / -DA with a 2–5 dBi dipole), mounted up high with a clear line of sight, are recommended for
   longer links. ESP-NOW is commonly reported to reach tens of meters or more in the open, but this hasn't been
   measured with this project yet. PCB-antenna boards are expected to do less, especially through walls and bodies.
-  See checklist step 26 for range testing. The CYD's PCB antenna is the weakest link: nodes it can't hear relay
+  See checklist step 30 for range testing. The CYD's PCB antenna is the weakest link: nodes it can't hear relay
   through the others.
 - The contact marker is a **guess from link geometry**, not a position. There is **no distance and no bearing**
   beyond which mapped links are disturbed, and the map is only as good as your placement.
@@ -157,34 +180,39 @@ group key. Synthetic radio and CSI model: not measured data.*
   can't tell a deer from a person.
 - Everything is on one channel. Busy 2.4 GHz neighbours raise the noise floor and cost packets.
 
-**Setup:** flash the CYD (`cyd`) and the nodes (`node`, or `helper` set to mode 3) with the same
-`CFG_PERIM_GROUP` / `CFG_PERIM_CHANNEL`. On the CYD, **SETUP > MODE PERIMETER > APPLY** (a helper in range
-follows). Power the nodes, wait ~25 s for each link to calibrate (keep the area quiet), then walk it. Node serial
-`status` prints its ID, hops, neighbours and every link score.
+**Setup:** flash the CYD (`cyd`, or `cyd-node` to lock it to PERIMETER) and the nodes (`node`, or `helper`
+set to mode 3, or more CYDs with `cyd-node`) with the same `CFG_PERIM_GROUP` / `CFG_PERIM_CHANNEL`. On a CYD,
+**SETUP > MODE PERIMETER > APPLY**. The first unit up becomes master and takes node 1; the others number in
+join order. Pick a shape, wait until the HUD no longer says waiting for nodes, leave the area quiet ~25 s so
+each link can calibrate, then walk it. Node serial `status` prints MASTER/follower, node number, id, hops,
+neighbours and every link score.
 
 ## Build and flash
 
 1. Install [PlatformIO](https://platformio.org/install) (`pip install platformio`).
 2. `cp include/csi_config.example.h include/csi_config.h` and edit it: the mode, your router's **fixed** channel,
    and the WiFi/hotspot passwords if you want pings and the dashboard. `csi_config.h` is gitignored: never commit it.
-3. Build all: `pio run` (envs `cyd`, `helper` and `node`).
+3. Build all: `pio run` (envs `cyd`, `helper`, `node` and `cyd-node`).
 4. Flash:
-   - CYD: `pio run -e cyd -t upload --upload-port <CYD port>`
+   - CYD (master or follower): `pio run -e cyd -t upload --upload-port <CYD port>`
+   - CYD locked to PERIMETER: `pio run -e cyd-node -t upload --upload-port <CYD port>`
    - helper: `pio run -e helper -t upload --upload-port <helper port>`
-   - perimeter nodes: `pio run -e node -t upload --upload-port <node port>` (one per board)
+   - bare perimeter nodes: `pio run -e node -t upload --upload-port <node port>` (one per board)
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.2.0 with the device theme:
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.3.0 (shape layouts, node numbers, master election, 1-bit node screen and themes):
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 21.1 % (69,016 B) | 54.6 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| helper | 14.1 % (46,364 B) | 60.4 % |
-| node | 14.0 % (46,020 B) | 60.0 % |
+| cyd | 26.2 % (85,912 B) | 56.1 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| cyd-node | 25.3 % (82,888 B) | 55.5 % of a 1.9 MB app partition (`min_spiffs`) |
+| helper | 14.4 % (47,124 B) | 60.7 % |
+| node | 14.3 % (46,780 B) | 60.4 % |
 
 The CYD allocates its big buffers on the heap only when needed: the HUD sprite (20 KB) while HUD is open, the
-waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER.
+waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER. The 1-bit node / retro path
+uses a 160×120 work buffer, blit 2× onto the 320×240 panel.
 
 PC unit tests for the DSP and perimeter code (no board needed): `test/host/run.sh`. It also builds the
 simulators (`sim_log`, `sim_perimeter`).
@@ -225,9 +253,13 @@ capped at **25 fps** and runs at the lowest task priority, below the CSI pipelin
 | ![boot](docs/media/cyd-splash-render.png) | ![scan](docs/media/cyd-boot-scan-render.png) | ![wave](docs/media/cyd-wave-render.png) |
 | ![motion](docs/media/cyd-motion-render.png) | ![contact](docs/media/cyd-contact-render.png) | ![zones](docs/media/cyd-zones-render.png) |
 | ![setup](docs/media/cyd-setup-render.png) | ![hud](docs/media/cyd-hud-classic-render.png) | ![perimeter](docs/media/cyd-hud-perimeter-render.png) |
+| ![triangle](docs/media/cyd-hud-triangle-render.png) | ![square](docs/media/cyd-hud-square-render.png) | ![circle](docs/media/cyd-hud-circle-render.png) |
+| ![octagon](docs/media/cyd-hud-octagon-render.png) | ![retro](docs/media/cyd-hud-retro-render.png) | ![setup perim](docs/media/cyd-setup-perim-render.png) |
+| ![node idle](docs/media/cyd-node-idle-render.png) | ![node alert](docs/media/cyd-node-alert-render.png) |  |
 
-*All layout RENDERS with DEMO values (the perimeter HUD shows the SIMULATED ring), not photos. Animations are shown
-as one frame.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
+*All layout RENDERS with DEMO values (the original perimeter HUD shows the SIMULATED ring), not photos.
+Animations are shown as one frame; the node screens also have GIFs and frame strips in `docs/media/`.
+Auto-arrange positions are approximate.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
 
 ## Using it
 
@@ -236,7 +268,8 @@ as one frame.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
   links are lines: grey when quiet, amber, orange, then red as their score climbs, with dots marching along a
   disturbed link. A red corner-bracket target pings at the **contact estimate**, with a fading trail and an arrow
   for direction of travel; the side panel shows CONTACT / CLEAR, the trend and the strength. In PERIMETER, PLACE
-  / RING arrange the map and each node shows its battery. The marker is link geometry, not range or bearing.
+  / AUTO arrange the map (triangle, square, circle or octagon; auto positions are approximate) and each node
+  shows its number and battery. The marker is link geometry, not range or bearing.
 
   ![HUD perimeter render](docs/media/cyd-hud-perimeter-render.png)
   *HUD in PERIMETER: RENDER of the SIMULATED ring, not a photo.* Router mode:
@@ -260,8 +293,9 @@ as one frame.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
   there: 3 s countdown, then about 20 s of fingerprints. Repeat for each zone (2 or more). The current zone
   lights up red on the map (with a pulsing target), and only while someone is present.
 - **SETUP:** mode, channel, `k MOVE` and `k STILL` sensitivity (lower = more sensitive), **SCAN** to pick your
-  AP from heard beacons, REBASELINE, CSV mode, ABOUT. Mode and channel changes need **APPLY** (both boards
-  reboot).
+  AP from heard beacons, REBASELINE, CSV mode, ABOUT. In PERIMETER: **SHAPE**, **THEME** (colour or 1-bit retro),
+  **SCREENS** (node displays on/off) and **SLOTS** (manual slot assignment). Mode and channel changes need
+  **APPLY** (both boards reboot).
 - **Dashboard:** `http://cyd-csi.local` (or the IP on the serial log) when the CYD joined your WiFi or hotspot.
   Otherwise join the CYD's own `CYD-CSI-xxxx` soft-AP (password = `CFG_STANDALONE_AP_PASS`) and open
   `http://192.168.4.1`.
@@ -276,8 +310,10 @@ S,ms,state,level,bpm,zone,conf,drift,contact,trend,strength,link   # 1 Hz
 CSI_DATA,...,"[imag,real,...]"                          # raw, esp-csi layout (csv 2)
 ```
 
-Commands: `csv 0|1|2`, `label couch` / `label` (tag rows for training), `rebaseline`, `mode 0|1|2`,
-`chan <n>`, `factory`. The helper takes `status`, `mode`, `tx <hz>`, `ping <hz>`, `chan`, `csv on|off`.
+Commands: `csv 0|1|2`, `label couch` / `label` (tag rows for training), `rebaseline`, `mode 0|1|2|3`,
+`chan <n>`, `factory`, `shape triangle|square|circle|octagon`, `circlen N`, `slot <idhex> N`,
+`unslot <idhex>`, `slotmac aa:bb:cc:dd:ee:ff N`, `auto`, `theme color|retro`, `display all on|off`,
+`display <idhex> 0|1`. The helper takes `status`, `mode`, `tx <hz>`, `ping <hz>`, `chan`, `csv on|off`.
 
 ```
 pip install -r tools/requirements.txt
@@ -365,23 +401,33 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
     Walk across two crossing links: the marker should jump to the crossing.
 22. [ ] Carry one node out of the CYD's range (but in range of another node): it stays on the map, `hops` 2+.
 23. [ ] Flash one node with a different `CFG_PERIM_GROUP`: it never appears, and the others' `rejected` count rises.
-24. [ ] PLACE: move each node to its real spot; reboot the CYD; the placement is still there. RING restores the ring.
-25. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
-26. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
+24. [ ] PLACE or SLOTS: assign each node to a shape slot (or a freeform spot); reboot the master CYD; the
+    assignment is still there. AUTO restores auto-arrange (positions are approximate).
+25. [ ] SHAPE: switch triangle / square / circle / octagon; the map and expected tripwires change. With too few
+    nodes the HUD shows waiting for nodes x/N.
+26. [ ] Numbers: the first unit up is node 1 / MASTER. Later units take 2, 3, … and keep that number after a
+    reboot. Power off the master: another unit takes over; power it back: it reclaims master.
+27. [ ] On a follower CYD (`cyd-node`): the 1-bit node screen is always moving; walk a link and it flashes
+    TRIPPED / INTRUDER / ALERT!!!. SETUP > SCREENS OFF on the master blanks it; SCREENS ON brings it back.
+28. [ ] THEME on the master: COLOR and RETRO 1-bit, with a CRT transition; it is still there after a reboot.
+29. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
+30. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
     link range you get between nodes with your antennas (open field and through a wall).
 
 ## Project layout
 
 ```
 src/common/   portable DSP + sensing (csi_dsp, sensing), perimeter core (perimeter.*), radio,
-              perimeter node runtime (perim_node.*), settings, protocol
-src/cyd/      CYD firmware: engine, touch UI + HUD, perimeter base (perim_base.*), web dashboard, board init
+              perimeter node runtime (perim_node.*), 1-bit drawing + transitions (bitbit.*, font5x7.h),
+              settings, protocol
+src/cyd/      CYD firmware: engine, touch UI + HUD, perimeter base (perim_base.*), follower 1-bit
+              node screen (node_ui.*), web dashboard, board init
 src/helper/   helper firmware (also the `node` env with -DCSI_NODE_ONLY)
 web/          dashboard page (gzipped into the firmware at build time)
 include/      csi_config.example.h (copy to csi_config.h)
 test/host/    PC unit tests, synthetic log generator, perimeter ring simulator
 tools/        csi_tool.py (log/plot/raw/train), make_media.py, render_perimeter.py, demo_server.py,
-              render_cyd_mock.py
+              render_cyd_mock.py, render_shapes.py
 docs/devlog/  dated build notes (TEASER / DEEPDIVE)
 docs/media/   diagrams, simulated plots, renders (each labelled)
 ```

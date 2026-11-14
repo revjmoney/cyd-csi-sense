@@ -74,17 +74,27 @@ static void sendWave() {
 static void sendPerim() {
     static perim::PerimMap m;
     String o;
-    char b[96];
+    char b[256];
     if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
     app::perimCopy(m);
     uint32_t now = millis();
-    snprintf(b, sizeof(b), "{\"on\":true,\"base\":%u,\"nodes\":[", m.baseId);
+    snprintf(b, sizeof(b),
+             "{\"on\":true,\"base\":%u,\"shape\":\"%s\",\"circleN\":%u,\"need\":%d,\"ready\":%d,"
+             "\"waiting\":%s,\"theme\":\"%s\",\"screens\":%s,\"master\":%s,\"node\":%u,\"nodes\":[",
+             m.baseId, perim::shapeName(m.shape), m.circleN, m.needCount(), m.readyCount(),
+             m.waiting() ? "true" : "false", app::perimTheme() == app::THEME_RETRO ? "retro" : "color",
+             app::perimDisplaysOn() ? "true" : "false", app::perimIsMaster() ? "true" : "false", app::perimNodeNum());
     o += b;
     bool first = true;
     for (auto& n : m.nodes) {
         if (!n.used) continue;
-        snprintf(b, sizeof(b), "%s{\"id\":%u,\"x\":%d,\"y\":%d,\"v\":%u,\"h\":%u,\"age\":%u}", first ? "" : ",", n.id, n.x,
-                 n.y, n.vbat, n.hops, (unsigned)(n.lastMs ? (now - n.lastMs) / 1000 : 9999));
+        snprintf(b, sizeof(b),
+                 "%s{\"id\":%u,\"x\":%d,\"y\":%d,\"v\":%u,\"h\":%u,\"age\":%u,\"num\":%u,\"slot\":%d,"
+                 "\"locked\":%s,\"placed\":%s,\"scr\":%s}",
+                 first ? "" : ",", n.id, n.x, n.y, n.vbat, n.hops,
+                 (unsigned)(n.lastMs ? (now - n.lastMs) / 1000 : 9999), n.nodeNum, (int)n.slot,
+                 n.slotLocked ? "true" : "false", n.placed ? "true" : "false",
+                 app::perimNodeDisplayOn(n.id) ? "true" : "false");
         o += b;
         first = false;
     }
@@ -119,6 +129,34 @@ void begin() {
         app::settings().mode = (uint8_t)m;
         s_srv.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
         s_applyPending = true;  // reply first, reboot from loop()
+    });
+    s_srv.on("/api/perim/shape", HTTP_POST, [] {
+        const String s = s_srv.hasArg("s") ? s_srv.arg("s") : "";
+        int n = s_srv.hasArg("n") ? s_srv.arg("n").toInt() : 0;
+        app::perimSetShape(perim::shapeFromName(s.c_str()), n);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/slot", HTTP_POST, [] {
+        int id = s_srv.hasArg("id") ? s_srv.arg("id").toInt() : -1;
+        int sl = s_srv.hasArg("slot") ? s_srv.arg("slot").toInt() : -1;
+        if (id < 0) { s_srv.send(400, "application/json", "{\"ok\":false}"); return; }
+        app::perimAssignSlot((uint16_t)id, sl);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/auto", HTTP_POST, [] {
+        app::perimAutoLayout();
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/theme", HTTP_POST, [] {
+        const String s = s_srv.hasArg("t") ? s_srv.arg("t") : "";
+        app::perimSetTheme(s == "retro" ? app::THEME_RETRO : app::THEME_COLOR);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
+    });
+    s_srv.on("/api/perim/display", HTTP_POST, [] {
+        int id = s_srv.hasArg("id") ? s_srv.arg("id").toInt() : 0;
+        bool on = !s_srv.hasArg("on") || s_srv.arg("on") != "0";
+        app::perimSetDisplays((uint16_t)id, on);
+        s_srv.send(200, "application/json", "{\"ok\":true}");
     });
     s_srv.onNotFound([] { s_srv.send(404, "text/plain", "not found"); });
     s_srv.begin();

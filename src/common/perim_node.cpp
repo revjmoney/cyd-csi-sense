@@ -28,6 +28,25 @@ static volatile uint16_t s_vbat = 0;
 static volatile bool s_rebase = false;
 static volatile uint32_t s_beaconsTx = 0, s_sumTx = 0, s_relayed = 0, s_rejected = 0;
 static uint32_t s_resetMask = 0;  // slots (re)assigned in the WiFi task, reset in the CSI task
+static ClusterElect s_el;
+static RoleSink s_onRole;
+static DispSink s_onDisp;
+static IdentSink s_onIdent;
+static volatile bool s_dispOn = true;
+static bool s_sinkStarted = false;
+static uint32_t s_lastJoinMs = 0, s_lastDispMs = 0;
+
+static void sendCtrl(uint8_t cmd, uint16_t target, uint8_t nodeNum, uint32_t joinSeq, uint8_t disp) {
+    PCtrl c = {};
+    c.h = {kMagicP, kPVer, PT_CTRL, s_key.id, s_id};
+    c.cmd = cmd;
+    c.nodeNum = nodeNum;
+    c.target = target;
+    c.joinSeq = joinSeq;
+    c.disp = disp;
+    sealFrame((uint8_t*)&c, sizeof(c), s_key);
+    radioEspNowBroadcast(&c, sizeof(c));
+}
 
 struct Frame { uint16_t len; uint8_t buf[summarySize(kMaxEntries)]; };
 
@@ -64,8 +83,39 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
         float rssi = slot >= 0 ? s_nt.n[slot].rssi : -70;
         slot = s_nt.upsert(mac, b, rssi, now, &nw);
         if (slot >= 0 && nw) s_resetMask |= 1u << slot;
+        Announce an = {};
+        an.used = true;
+        an.id = b.h.src;
+        memcpy(an.mac, mac, 6);
+        an.nodeNum = b.nodeNum;
+        an.joinSeq = b.joinSeq;
+        an.flags = b.flags;
+        s_el.hear(an, now);
         portEXIT_CRITICAL(&s_mux);
         if (s_onBeacon) s_onBeacon(b, now);
+        return;
+    }
+    if (type == PT_CTRL) {
+        PCtrl c;
+        memcpy(&c, data, sizeof(c));
+        if (c.h.src == s_id) return;
+        if (c.cmd == PC_ASSIGN && c.target == s_id) {
+            portENTER_CRITICAL(&s_mux);
+            s_el.applyAssign(c.nodeNum, c.joinSeq);
+            portEXIT_CRITICAL(&s_mux);
+            if (s_onIdent) s_onIdent(c.nodeNum, c.joinSeq);
+        } else if (c.cmd == PC_JOIN && C.isBase) {
+            uint32_t js = 0;
+            uint8_t num;
+            portENTER_CRITICAL(&s_mux);
+            num = s_el.assignNext(c.h.src, nullptr, &js);
+            portEXIT_CRITICAL(&s_mux);
+            sendCtrl(PC_ASSIGN, c.h.src, num, js, 0xff);
+        } else if (c.cmd == PC_DISP && (c.target == 0 || c.target == s_id)) {
+            bool on = c.disp != 0;
+            s_dispOn = on;
+            if (s_onDisp) s_onDisp(on);
+        }
         return;
     }
     PSummaryHead h;
@@ -101,13 +151,17 @@ static void beaconTask(void*) {
         ms = ms * 9 / 10 + esp_random() % (ms / 5 + 1);
         vTaskDelayUntil(&last, pdMS_TO_TICKS(ms));
         b.seq++;
-        b.flags = (C.isBase ? PF_BASE : 0) | (C.lowPower ? PF_LOWPOWER : 0) | (C.nodeBuild ? PF_NODE_BUILD : 0);
         portENTER_CRITICAL(&s_mux);
+        b.flags = (C.isBase ? PF_BASE : 0) | (C.lowPower ? PF_LOWPOWER : 0) | (C.nodeBuild ? PF_NODE_BUILD : 0)
+                | (C.hasDisplay ? PF_HAS_DISPLAY : 0) | (s_dispOn ? PF_DISP_ON : 0);
         b.hops = s_nt.hopsToBase(C.isBase);
         b.nNbr = (uint8_t)s_nt.count();
+        b.nodeNum = s_el.self.nodeNum;
+        b.joinSeq = s_el.self.joinSeq;
         portEXIT_CRITICAL(&s_mux);
         b.vbatMv = s_vbat;
         b.hz = hz;
+        b.pad = 0;
         sealFrame((uint8_t*)&b, sizeof(b), s_key);
         if (radioEspNowBroadcast(&b, sizeof(b))) s_beaconsTx++;
     }
@@ -189,15 +243,72 @@ static void sinkTask(void*) {  // base only: hand summaries to the map outside t
     }
 }
 
-void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon, OtherEspNow other) {
+
+static void electTask(void*) {
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(250));
+        uint32_t now = millis();
+        portENTER_CRITICAL(&s_mux);
+        uint8_t ev = s_el.tick(now);
+        bool master = s_el.isMaster();
+        uint8_t num = s_el.self.nodeNum;
+        uint32_t js = s_el.self.joinSeq;
+        // assign any unassigned live peers
+        Announce need[kMaxNodes];
+        int nn = 0;
+        if (master) {
+            for (int i = 0; i < kMaxNodes; i++)
+                if (s_el.peers[i].used && s_el.peers[i].nodeNum == 0) need[nn++] = s_el.peers[i];
+        }
+        bool wantJoin = (ev & 8) && !master && s_el.self.joinSeq == 0;
+        portEXIT_CRITICAL(&s_mux);
+        if (ev & 6) {  // became or left master
+            C.isBase = master;
+            if (s_onRole) s_onRole(master, num, js);
+            Serial.printf("[perim] %s  node %u  joinSeq %u  id %04X\n",
+                          master ? "MASTER" : "follower", num, (unsigned)js, s_id);
+        }
+        if (ev & 1 && s_onIdent && num) s_onIdent(num, js);
+        if (master) {
+            for (int i = 0; i < nn; i++) {
+                uint32_t ajs = 0;
+                uint8_t an;
+                portENTER_CRITICAL(&s_mux);
+                an = s_el.assignNext(need[i].id, need[i].mac, &ajs);
+                portEXIT_CRITICAL(&s_mux);
+                sendCtrl(PC_ASSIGN, need[i].id, an, ajs, 0xff);
+            }
+            if (now - s_lastDispMs > 5000) {
+                s_lastDispMs = now;
+                sendCtrl(PC_DISP, 0, 0, 0, s_dispOn ? 1 : 0);
+            }
+        } else if (wantJoin && now - s_lastJoinMs > 1000) {
+            s_lastJoinMs = now;
+            sendCtrl(PC_JOIN, 0, 0, 0, 0xff);
+        }
+    }
+}
+
+void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon, OtherEspNow other,
+              RoleSink onRole, DispSink onDisp, IdentSink onIdent) {
     C = cfg;
+    C.isBase = false;  // election decides; first-boot listen starts us as a follower
     s_key = groupKeyFrom(cfg.group);
     s_onSummary = onSummary;
     s_onBeacon = onBeacon;
     s_other = other;
+    s_onRole = onRole;
+    s_onDisp = onDisp;
+    s_onIdent = onIdent;
+    s_dispOn = cfg.displayOn;
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     s_id = nodeIdFromMac(mac);
+    s_el.reset();
+    uint8_t fl = (cfg.hasDisplay ? PF_HAS_DISPLAY : 0) | (cfg.displayOn ? PF_DISP_ON : 0);
+    s_el.setSelf(s_id, mac, cfg.nodeNum, cfg.joinSeq, fl);
+    s_el.setListenUntil(millis() + kElectListenMs);
     s_links = new PerimLink[kMaxNbr];
     for (int i = 0; i < kMaxNbr; i++) s_links[i].k = C.kSigma;
     if (C.lowPower) setCpuFrequencyMhz(80);
@@ -213,7 +324,10 @@ void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon
     xTaskCreatePinnedToCore(csiTask, "pcsi", 6144, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(beaconTask, "pbcn", 3072, nullptr, 6, nullptr, 1);
     xTaskCreatePinnedToCore(relayTask, "prly", 3072, nullptr, 6, nullptr, 1);
-    if (C.isBase) xTaskCreatePinnedToCore(sinkTask, "psink", 4096, nullptr, 4, nullptr, 1);
+    // always start the summary sink so a node that is later elected master can ingest
+    xTaskCreatePinnedToCore(sinkTask, "psink", 4096, nullptr, 4, nullptr, 1);
+    s_sinkStarted = true;
+    xTaskCreatePinnedToCore(electTask, "pelct", 3072, nullptr, 4, nullptr, 1);
 }
 
 NodeStats nodeStats() {
@@ -231,6 +345,13 @@ NodeStats nodeStats() {
     s.rejected = s_rejected;
     s.csi = radioCsiSeen();
     s.dropped = radioCsiDropped();
+    portENTER_CRITICAL(&s_mux);
+    s.nodeNum = s_el.self.nodeNum;
+    s.joinSeq = s_el.self.joinSeq;
+    s.isMaster = s_el.isMaster();
+    portEXIT_CRITICAL(&s_mux);
+    s.displayOn = s_dispOn;
+    s.hasDisplay = C.hasDisplay;
     return s;
 }
 
@@ -250,6 +371,25 @@ int nodeLinks(LinkView* out, int max) {
 }
 
 void nodeRebaseline() { s_rebase = true; }
+
+bool nodeIsMaster() { return s_el.isMaster(); }
+uint8_t nodeNumber() { return s_el.self.nodeNum; }
+uint32_t nodeJoinSeq() { return s_el.self.joinSeq; }
+uint16_t nodeMasterId() { return s_el.masterId_; }
+bool nodeDisplayOn() { return s_dispOn; }
+void nodeSetDisplay(bool on) {
+    s_dispOn = on;
+    if (s_onDisp) s_onDisp(on);
+}
+void nodeSendDisplay(uint16_t target, bool on) {
+    sendCtrl(PC_DISP, target, 0, 0, on ? 1 : 0);
+    if (target == 0 || target == s_id) {
+        s_dispOn = on;
+        if (s_onDisp) s_onDisp(on);
+    }
+}
+const ClusterElect& nodeElect() { return s_el; }
+
 
 }  // namespace perim
 }  // namespace csi

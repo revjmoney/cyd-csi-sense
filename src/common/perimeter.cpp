@@ -91,6 +91,8 @@ uint8_t openFrame(const uint8_t* buf, size_t len, const GroupKey& g) {
         if (len < summarySize(0)) return 0;
         uint8_t n = buf[sizeof(PSummaryHead) - 1];
         if (n > kMaxEntries || len != summarySize(n)) return 0;
+    } else if (h.type == PT_CTRL) {
+        if (len != sizeof(PCtrl)) return 0;
     } else {
         return 0;
     }
@@ -207,6 +209,8 @@ int NeighborTable::upsert(const uint8_t* mac, const PBeacon& b, float rssi, uint
     x.flags = b.flags;
     x.hops = b.hops;
     x.vbat = b.vbatMv;
+    x.nodeNum = b.nodeNum;
+    x.joinSeq = b.joinSeq;
     x.rssi += 0.2f * (rssi - x.rssi);
     x.lastMs = nowMs;
     return s;
@@ -296,13 +300,16 @@ int PerimMap::ensureLink(uint16_t a, uint16_t b) {
     return fr;
 }
 
-void PerimMap::touchNode(uint16_t id, uint16_t vbat, uint8_t hops, uint8_t flags, uint32_t nowMs) {
+void PerimMap::touchNode(uint16_t id, uint16_t vbat, uint8_t hops, uint8_t flags, uint32_t nowMs,
+                        uint8_t nodeNum, uint32_t joinSeq) {
     int i = ensureNode(id, nowMs);
     if (i < 0) return;
     nodes[i].lastMs = nowMs;
     nodes[i].vbat = vbat;
     nodes[i].hops = id == baseId ? 0 : hops;
     nodes[i].flags = flags | (id == baseId ? PF_BASE : 0);
+    if (nodeNum) nodes[i].nodeNum = nodeNum;
+    if (joinSeq) nodes[i].joinSeq = joinSeq;
 }
 
 void PerimMap::ingest(const PSummaryHead& h, const PEntry* e, uint32_t nowMs) {
@@ -346,45 +353,168 @@ int PerimMap::linkCount() const {
     return c;
 }
 
-// Ring layout: the base in the middle, the others around a circle in "chain" order (walk to
-// the strongest unvisited neighbour), which usually matches a physical ring of nodes.
+
+int PerimMap::slotCount() const { return shapeSlotCount(shape, circleN); }
+int PerimMap::needCount() const { return shapeNeedCount(shape, circleN); }
+int PerimMap::readyCount() const {
+    int c = 0;
+    for (auto& n : nodes) if (n.used && n.id != baseId) c++;
+    return c;
+}
+
+void PerimMap::setShape(LayoutShape s, int n) {
+    if (s >= SHAPE_COUNT) s = SHAPE_CIRCLE;
+    shape = s;
+    if (n > 0) {
+        int v = n < 3 ? 3 : n > kMaxNodes - 1 ? kMaxNodes - 1 : n;
+        circleN = (uint8_t)v;
+    }
+    int ns = slotCount();
+    for (auto& node : nodes)
+        if (node.slotLocked && (node.slot < 0 || node.slot >= ns)) {
+            node.slotLocked = false;
+            node.slot = -1;
+        }
+    layoutDirty = true;
+}
+
+void PerimMap::assignSlot(uint16_t id, int slot) {
+    int i = ensureNode(id, 0);
+    if (i < 0) return;
+    int ns = slotCount();
+    if (slot < 0) {
+        nodes[i].slotLocked = false;
+        nodes[i].slot = -1;
+        layoutDirty = true;
+        return;
+    }
+    if (slot >= ns) slot = ns - 1;
+    for (auto& n : nodes)
+        if (n.used && n.slotLocked && n.slot == slot && n.id != id) {
+            n.slotLocked = false;
+            n.slot = -1;
+        }
+    nodes[i].slot = (int8_t)slot;
+    nodes[i].slotLocked = true;
+    nodes[i].placed = false;
+    layoutDirty = true;
+}
+
+void PerimMap::clearSlots() {
+    for (auto& n : nodes) {
+        n.placed = false;
+        n.slotLocked = false;
+        n.slot = -1;
+    }
+    layoutDirty = true;
+}
+
+uint16_t PerimMap::occupant(int slot) const {
+    for (auto& n : nodes)
+        if (n.used && n.slot == slot) return n.id;
+    return 0;
+}
+
+int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
+    uint8_t sa[kMaxLinks], sb[kMaxLinks];
+    int n = shapeExpectedPairs(shape, nSlots > 0 ? nSlots : circleN, sa, sb, kMaxLinks);
+    int o = 0;
+    for (int i = 0; i < n && o < max; i++) {
+        a[o] = occupant(sa[i]);
+        b[o] = occupant(sb[i]);
+        o++;
+    }
+    return o;
+}
+
+// Shape slots: the base stays in the middle unless it has a manual slot or freeform
+// position. Unlocked nodes are auto-arranged in RSSI ring order (fallback: id/MAC
+// order). Positions from auto-arrange are approximate.
 void PerimMap::layout() {
     layoutDirty = false;
-    int order[kMaxNodes], n = 0;
-    bool done[kMaxNodes] = {};
+    int locked = 0, autos = 0;
+    int autoIdx[kMaxNodes];
+    uint16_t autoIds[kMaxNodes];
+    for (int i = 0; i < kMaxNodes; i++) {
+        if (!nodes[i].used) continue;
+        if (nodes[i].slotLocked) locked++;
+        else if (nodes[i].placed) continue;
+        else if (nodes[i].id == baseId) continue;
+        else {
+            autoIdx[autos] = i;
+            autoIds[autos] = nodes[i].id;
+            autos++;
+        }
+    }
+    int want = shapeNeedCount(shape, circleN);
+    int live = locked + autos;
+    int ns = want;
+    if (shape == SHAPE_CIRCLE && live > ns) ns = live;
+    if (ns < 1) ns = want;
+    nSlots = (uint8_t)ns;
+    for (int s = 0; s < ns; s++) shapeSlotXY(shape, ns, s, &slotX[s], &slotY[s]);
+
     int bi = findNode(baseId);
-    if (bi >= 0) done[bi] = true;
-    int cur = -1;
-    for (;;) {
-        int next = -1, bestR = -1000;
-        if (cur >= 0) {
-            for (auto& l : links) {
-                if (!l.used) continue;
-                int o = -1;
-                if (l.a == nodes[cur].id) o = findNode(l.b);
-                else if (l.b == nodes[cur].id) o = findNode(l.a);
-                if (o >= 0 && !done[o] && l.rssi > bestR) { bestR = l.rssi; next = o; }
+    if (bi >= 0 && nodes[bi].slotLocked && nodes[bi].slot >= 0 && nodes[bi].slot < ns) {
+        if (!nodes[bi].placed) {
+            nodes[bi].x = slotX[nodes[bi].slot];
+            nodes[bi].y = slotY[nodes[bi].slot];
+        }
+    } else if (bi >= 0 && !nodes[bi].placed) {
+        nodes[bi].x = (int16_t)(kMapSize / 2);
+        nodes[bi].y = (int16_t)(kMapSize / 2);
+        nodes[bi].slot = -1;
+    }
+
+    bool taken[kMaxNodes] = {};
+    for (auto& n : nodes) {
+        if (!n.used) continue;
+        if (n.slotLocked && n.slot >= 0 && n.slot < ns) {
+            taken[n.slot] = true;
+            if (!n.placed) {
+                n.x = slotX[n.slot];
+                n.y = slotY[n.slot];
             }
         }
-        if (next < 0) {  // start / jump: lowest unvisited id
-            for (int i = 0; i < kMaxNodes; i++)
-                if (nodes[i].used && !done[i] && (next < 0 || nodes[i].id < nodes[next].id)) next = i;
-        }
-        if (next < 0) break;
-        done[next] = true;
-        order[n++] = next;
-        cur = next;
     }
-    const float c = kMapSize / 2.0f, r = kMapSize * 0.40f;
-    if (bi >= 0 && !nodes[bi].placed) { nodes[bi].x = (int16_t)c; nodes[bi].y = (int16_t)c; }
-    for (int k = 0; k < n; k++) {
-        MapNode& m = nodes[order[k]];
-        if (m.placed) continue;
-        float a = -1.5707963f + 6.2831853f * k / (n ? n : 1);
-        m.x = (int16_t)(c + r * cosf(a));
-        m.y = (int16_t)(c + r * sinf(a));
+    if (autos <= 0) return;
+
+    int8_t rssi[kMaxNodes * kMaxNodes];
+    for (int i = 0; i < autos * autos; i++) rssi[i] = -100;
+    for (int i = 0; i < autos; i++) rssi[i * autos + i] = 0;
+    for (auto& l : links) {
+        if (!l.used) continue;
+        int ia = -1, ib = -1;
+        for (int k = 0; k < autos; k++) {
+            if (autoIds[k] == l.a) ia = k;
+            if (autoIds[k] == l.b) ib = k;
+        }
+        if (ia < 0 || ib < 0) continue;
+        rssi[ia * autos + ib] = l.rssi;
+        rssi[ib * autos + ia] = l.rssi;
+    }
+    uint16_t order[kMaxNodes];
+    ringOrderFromRssi(autoIds, rssi, autos, order);
+
+    int nextSlot = 0;
+    for (int k = 0; k < autos; k++) {
+        while (nextSlot < ns && taken[nextSlot]) nextSlot++;
+        if (nextSlot >= ns) break;
+        int idx = -1;
+        for (int i = 0; i < autos; i++)
+            if (autoIds[i] == order[k]) { idx = autoIdx[i]; break; }
+        if (idx < 0) continue;
+        MapNode& m = nodes[idx];
+        m.slot = (int8_t)nextSlot;
+        if (!m.placed) {
+            m.x = slotX[nextSlot];
+            m.y = slotY[nextSlot];
+        }
+        taken[nextSlot] = true;
+        nextSlot++;
     }
 }
+
 
 static bool segCross(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy, float& px, float& py) {
     float rx = bx - ax, ry = by - ay, sx = dx - cx, sy = dy - cy;
@@ -472,6 +602,343 @@ void PerimMap::update(uint32_t nowMs) {
         else if (toward < -25) contact.trend = -1;
     }
 }
+
+// ---------------- layout shapes ----------------
+const char* shapeName(LayoutShape s) {
+    static const char* k[] = {"triangle", "square", "circle", "octagon"};
+    return s < SHAPE_COUNT ? k[s] : "circle";
+}
+LayoutShape shapeFromName(const char* s) {
+    if (!s || !*s) return SHAPE_CIRCLE;
+    if (!strcmp(s, "triangle") || !strcmp(s, "tri")) return SHAPE_TRIANGLE;
+    if (!strcmp(s, "square") || !strcmp(s, "sq")) return SHAPE_SQUARE;
+    if (!strcmp(s, "octagon") || !strcmp(s, "oct")) return SHAPE_OCTAGON;
+    if (!strcmp(s, "circle") || !strcmp(s, "ring")) return SHAPE_CIRCLE;
+    return SHAPE_CIRCLE;
+}
+static int clampCircleN(int n) { return n < 3 ? 3 : n > kMaxNodes - 1 ? kMaxNodes - 1 : n; }
+int shapeSlotCount(LayoutShape s, int circleN) {
+    switch (s) {
+        case SHAPE_TRIANGLE: return 3;
+        case SHAPE_SQUARE: return 4;
+        case SHAPE_OCTAGON: return 8;
+        default: return clampCircleN(circleN);
+    }
+}
+int shapeNeedCount(LayoutShape s, int circleN) { return shapeSlotCount(s, circleN); }
+
+void shapeSlotXY(LayoutShape s, int circleN, int slot, int16_t* x, int16_t* y) {
+    const float c = kMapSize / 2.0f, r = kMapSize * 0.40f;
+    const float pi = 3.14159265f;
+    int n = shapeSlotCount(s, circleN);
+    if (n < 1) n = 1;
+    if (slot < 0) slot = 0;
+    slot %= n;
+    float ang;
+    if (s == SHAPE_SQUARE) {
+        // axis-aligned square, vertices on the same ring, top-left first, clockwise (y down)
+        ang = -0.75f * pi + 0.5f * pi * slot;  // -135, -45, 45, 135 deg
+    } else if (s == SHAPE_OCTAGON) {
+        // flat-top octagon, first vertex at -90+22.5 deg
+        ang = -0.5f * pi + 0.125f * pi + (2 * pi * slot / 8.0f);
+    } else {
+        // triangle and circle: first slot at the top, even spacing
+        ang = -0.5f * pi + 2 * pi * slot / (float)n;
+    }
+    int xx = (int)(c + r * cosf(ang) + 0.5f);
+    int yy = (int)(c + r * sinf(ang) + 0.5f);
+    if (xx < 0) xx = 0;
+    if (yy < 0) yy = 0;
+    if (xx > kMapSize) xx = kMapSize;
+    if (yy > kMapSize) yy = kMapSize;
+    if (x) *x = (int16_t)xx;
+    if (y) *y = (int16_t)yy;
+}
+
+int shapeExpectedPairs(LayoutShape s, int circleN, uint8_t* a, uint8_t* b, int max) {
+    int n = shapeSlotCount(s, circleN);
+    int o = 0;
+    auto add = [&](int i, int j) {
+        if (o >= max) return;
+        if (i > j) { int t = i; i = j; j = t; }
+        for (int k = 0; k < o; k++) if (a[k] == i && b[k] == j) return;
+        a[o] = (uint8_t)i;
+        b[o] = (uint8_t)j;
+        o++;
+    };
+    for (int i = 0; i < n; i++) add(i, (i + 1) % n);  // edges
+    if (s == SHAPE_SQUARE && n == 4) {
+        add(0, 2);
+        add(1, 3);
+    } else if (s == SHAPE_OCTAGON && n == 8) {
+        for (int i = 0; i < 4; i++) add(i, i + 4);      // diameters
+        for (int i = 0; i < n; i++) add(i, (i + 2) % n);  // skip-1 chords
+    } else if (s == SHAPE_CIRCLE) {
+        if ((n & 1) == 0) {
+            for (int i = 0; i < n / 2; i++) add(i, i + n / 2);
+        }
+        if (n >= 5)
+            for (int i = 0; i < n; i++) add(i, (i + 2) % n);
+    }
+    return o;
+}
+
+// ---------------- RSSI ring order ----------------
+int ringOrderFromRssi(const uint16_t* ids, const int8_t* rssi, int n, uint16_t* order) {
+    if (n <= 0) return 0;
+    if (n == 1) { order[0] = ids[0]; return 1; }
+    // If every off-diagonal is the missing-link floor, fall back to id (MAC) order.
+    bool any = false;
+    for (int i = 0; i < n && !any; i++)
+        for (int j = 0; j < n; j++)
+            if (i != j && rssi[i * n + j] > -100) any = true;
+    if (!any) {
+        int ix[kMaxNodes];
+        for (int i = 0; i < n; i++) ix[i] = i;
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++)
+                if (ids[ix[j]] < ids[ix[i]]) { int t = ix[i]; ix[i] = ix[j]; ix[j] = t; }
+        for (int i = 0; i < n; i++) order[i] = ids[ix[i]];
+        return n;
+    }
+    // Try each start; greedy nearest-neighbour tour; pick the one with the best
+    // closing-sum of RSSI (including the edge back to start).
+    int bestStart = 0, bestScore = -1000000;
+    uint16_t best[kMaxNodes];
+    for (int start = 0; start < n; start++) {
+        bool used[kMaxNodes] = {};
+        int tour[kMaxNodes];
+        tour[0] = start;
+        used[start] = true;
+        int score = 0;
+        for (int step = 1; step < n; step++) {
+            int cur = tour[step - 1], nxt = -1, br = -1000;
+            for (int j = 0; j < n; j++)
+                if (!used[j] && rssi[cur * n + j] > br) { br = rssi[cur * n + j]; nxt = j; }
+            if (nxt < 0) {  // jump to lowest remaining id
+                for (int j = 0; j < n; j++)
+                    if (!used[j] && (nxt < 0 || ids[j] < ids[nxt])) nxt = j;
+                br = -100;
+            }
+            tour[step] = nxt;
+            used[nxt] = true;
+            score += br;
+        }
+        score += rssi[tour[n - 1] * n + tour[0]];
+        if (score > bestScore || (score == bestScore && ids[start] < ids[bestStart])) {
+            bestScore = score;
+            bestStart = start;
+            for (int i = 0; i < n; i++) best[i] = ids[tour[i]];
+        }
+    }
+    // Rotate so the tour starts at the lowest id, then flip so the next hop is the
+    // lower of the two neighbours (stable orientation).
+    int rot = 0;
+    for (int i = 1; i < n; i++) if (best[i] < best[rot]) rot = i;
+    uint16_t tmp[kMaxNodes];
+    for (int i = 0; i < n; i++) tmp[i] = best[(rot + i) % n];
+    if (n >= 3 && tmp[1] > tmp[n - 1]) {
+        for (int i = 1; i < (n + 1) / 2; i++) {
+            uint16_t s = tmp[i];
+            tmp[i] = tmp[n - i];
+            tmp[n - i] = s;
+        }
+    }
+    for (int i = 0; i < n; i++) order[i] = tmp[i];
+    return n;
+}
+
+// ---------------- master election ----------------
+bool ClusterElect::better(uint32_t jsA, const uint8_t* macA, uint32_t jsB, const uint8_t* macB) {
+    bool aOn = jsA != 0, bOn = jsB != 0;
+    if (aOn != bOn) return aOn;
+    if (aOn && jsA != jsB) return jsA < jsB;
+    return memcmp(macA, macB, 6) < 0;
+}
+
+void ClusterElect::reset() { *this = ClusterElect(); }
+
+void ClusterElect::setSelf(uint16_t id, const uint8_t* mac, uint8_t nodeNum, uint32_t joinSeq, uint8_t flags) {
+    self.used = true;
+    self.id = id;
+    if (mac) memcpy(self.mac, mac, 6);
+    self.nodeNum = nodeNum;
+    self.joinSeq = joinSeq;
+    self.flags = (uint8_t)(flags & ~PF_BASE);
+    bumpWatermarks();
+}
+
+void ClusterElect::bumpWatermarks() {
+    if (self.joinSeq + 1 > nextJoinSeq_) nextJoinSeq_ = self.joinSeq + 1;
+    if (self.nodeNum + 1 > nextNum_) nextNum_ = (uint8_t)(self.nodeNum + 1);
+    for (int i = 0; i < kMaxNodes; i++) {
+        if (!peers[i].used) continue;
+        if (peers[i].joinSeq + 1 > nextJoinSeq_) nextJoinSeq_ = peers[i].joinSeq + 1;
+        if (peers[i].nodeNum + 1 > nextNum_) nextNum_ = (uint8_t)(peers[i].nodeNum + 1);
+    }
+    if (nextNum_ < 1) nextNum_ = 1;
+    if (nextJoinSeq_ < 1) nextJoinSeq_ = 1;
+}
+
+void ClusterElect::hear(const Announce& a, uint32_t nowMs) {
+    if (!a.used || a.id == self.id) return;
+    int s = -1, free = -1;
+    for (int i = 0; i < kMaxNodes; i++) {
+        if (peers[i].used && peers[i].id == a.id) { s = i; break; }
+        if (!peers[i].used && free < 0) free = i;
+    }
+    if (s < 0) {
+        if (free < 0) return;
+        s = free;
+    }
+    peers[s] = a;
+    peers[s].used = true;
+    peers[s].lastMs = nowMs;
+    bumpWatermarks();
+}
+
+void ClusterElect::expire(uint32_t nowMs, uint32_t timeoutMs) {
+    for (int i = 0; i < kMaxNodes; i++)
+        if (peers[i].used && nowMs - peers[i].lastMs > timeoutMs) peers[i].used = false;
+}
+
+const Announce* ClusterElect::pickBest() const {
+    const Announce* best = nullptr;
+    if (self.used) best = &self;
+    for (int i = 0; i < kMaxNodes; i++) {
+        if (!peers[i].used) continue;
+        if (!best || better(peers[i].joinSeq, peers[i].mac, best->joinSeq, best->mac)) best = &peers[i];
+    }
+    return best;
+}
+
+void ClusterElect::becomeMaster() {
+    self.flags = (uint8_t)(self.flags | PF_BASE);
+    if (self.joinSeq == 0) self.joinSeq = 1;
+    if (self.nodeNum == 0) self.nodeNum = 1;
+    masterId_ = self.id;
+    bumpWatermarks();
+}
+
+void ClusterElect::leaveMaster() {
+    self.flags = (uint8_t)(self.flags & ~PF_BASE);
+}
+
+uint8_t ClusterElect::assignNext(uint16_t id, const uint8_t* mac, uint32_t* joinSeqOut) {
+    (void)mac;
+    // keep an existing number if unique
+    uint8_t have = 0;
+    for (int i = 0; i < kMaxNodes; i++)
+        if (peers[i].used && peers[i].id == id && peers[i].nodeNum) have = peers[i].nodeNum;
+    uint8_t num = have;
+    if (!num) {
+        num = nextNum_;
+        // skip numbers already taken by a live peer or by us
+        for (int guard = 0; guard < 64; guard++) {
+            bool taken = self.nodeNum == num;
+            for (int i = 0; i < kMaxNodes && !taken; i++)
+                if (peers[i].used && peers[i].id != id && peers[i].nodeNum == num) taken = true;
+            if (!taken) break;
+            num = (uint8_t)(num + 1);
+            if (num == 0) num = 1;
+        }
+    }
+    uint32_t js = 0;
+    for (int i = 0; i < kMaxNodes; i++)
+        if (peers[i].used && peers[i].id == id && peers[i].joinSeq) js = peers[i].joinSeq;
+    if (!js) js = nextJoinSeq_++;
+    if (num + 1 > nextNum_) nextNum_ = (uint8_t)(num + 1);
+    if (js + 1 > nextJoinSeq_) nextJoinSeq_ = js + 1;
+    if (joinSeqOut) *joinSeqOut = js;
+    return num;
+}
+
+void ClusterElect::applyAssign(uint8_t nodeNum, uint32_t joinSeq) {
+    if (nodeNum) self.nodeNum = nodeNum;
+    if (joinSeq) self.joinSeq = joinSeq;
+    bumpWatermarks();
+}
+
+uint8_t ClusterElect::tick(uint32_t nowMs) {
+    expire(nowMs);
+    uint8_t ev = 0;
+    bool wasMaster = isMaster();
+    uint8_t wasNum = self.nodeNum;
+    uint32_t wasJs = self.joinSeq;
+
+    const Announce* best = pickBest();
+    // unassigned: wait for a live master, or after the listen window become first if we win
+    if (self.joinSeq == 0) {
+        const Announce* liveM = nullptr;
+        for (int i = 0; i < kMaxNodes; i++)
+            if (peers[i].used && (peers[i].flags & PF_BASE) && nowMs - peers[i].lastMs < kElectFailMs)
+                liveM = &peers[i];
+        if (liveM) {
+            masterId_ = liveM->id;
+            leaveMaster();
+            ev |= 8;  // want PC_JOIN
+        } else if (nowMs >= listenUntilMs_) {
+            if (best && best->id == self.id) {
+                becomeMaster();
+            } else if (best) {
+                masterId_ = best->id;
+                leaveMaster();
+                ev |= 8;
+            }
+        }
+    } else {
+        // assigned: follow the best candidate, with failover and reclaim
+        bool masterGone = true;
+        if (isMaster()) masterGone = false;
+        else {
+            for (int i = 0; i < kMaxNodes; i++)
+                if (peers[i].used && peers[i].id == masterId_ && nowMs - peers[i].lastMs < kElectFailMs)
+                    masterGone = false;
+            if (masterId_ == 0) masterGone = true;
+        }
+        if (best && best->id == self.id) {
+            if (isMaster()) {
+                // yield if a better (already-assigned, lower joinSeq) peer has been
+                // heard steadily for kElectReclaimMs
+                const Announce* rival = nullptr;
+                for (int i = 0; i < kMaxNodes; i++) {
+                    if (!peers[i].used || peers[i].joinSeq == 0) continue;
+                    if (better(peers[i].joinSeq, peers[i].mac, self.joinSeq, self.mac)) {
+                        rival = &peers[i];
+                        break;
+                    }
+                }
+                if (rival) {
+                    if (betterId_ != rival->id) { betterId_ = rival->id; betterSinceMs_ = nowMs; }
+                    if (nowMs - betterSinceMs_ >= kElectReclaimMs) {
+                        leaveMaster();
+                        masterId_ = rival->id;
+                    }
+                } else {
+                    betterId_ = 0;
+                }
+            } else if (masterGone || nowMs >= listenUntilMs_) {
+                becomeMaster();
+            }
+        } else if (best) {
+            if (isMaster()) {
+                // a better candidate exists
+                if (betterId_ != best->id) { betterId_ = best->id; betterSinceMs_ = nowMs; }
+                if (masterGone || nowMs - betterSinceMs_ >= kElectReclaimMs) {
+                    leaveMaster();
+                    masterId_ = best->id;
+                }
+            } else {
+                masterId_ = best->id;
+                betterId_ = 0;
+            }
+        }
+    }
+    if (isMaster() != wasMaster) ev |= isMaster() ? 2 : 4;
+    if (self.nodeNum != wasNum || self.joinSeq != wasJs || (ev & 6)) ev |= 1;
+    return ev;
+}
+
 
 }  // namespace perim
 }  // namespace csi
