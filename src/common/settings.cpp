@@ -36,7 +36,7 @@ void macToStr(const uint8_t* m, char* out) {
 void settingsDefaults(Settings& s) {
     memset(&s, 0, sizeof(s));
     s.mode = CFG_FIELD_MODE < MODE_COUNT ? CFG_FIELD_MODE : 0;
-    s.channel = s.mode == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : CFG_WIFI_CHANNEL;
+    s.channel = s.mode == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : s.mode == MODE_PERIMETER ? CFG_PERIM_CHANNEL : CFG_WIFI_CHANNEL;
     parseMac(CFG_ROUTER_BSSID, s.apBssid);
     parseMac(CFG_HELPER_MAC, s.helperMac);
     s.kMove = CFG_K_MOVE;

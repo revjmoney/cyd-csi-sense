@@ -18,6 +18,9 @@
 //   2 = STANDALONE no outside WiFi: the helper runs its own soft-AP + ESP-NOW beacon
 //                  at a fixed rate on CFG_STANDALONE_CHANNEL, the CYD answers with ESP-NOW
 //                  so both directions are measured.
+//   3 = PERIMETER  any number of battery ESP32 nodes (helper or "node" firmware) plus the
+//                  CYD as base: they auto-join on CFG_PERIM_CHANNEL, measure every link
+//                  between them and relay per-link motion scores to the CYD's ring map.
 #define CFG_FIELD_MODE 0
 
 // ---- Radio ---------------------------------------------------------------
@@ -57,3 +60,17 @@
 #define CFG_BASELINE_SEC 30     // empty-room baseline captured at boot
 #define CFG_K_MOVE 4.0f         // moving threshold = baseline mean + k * baseline std
 #define CFG_K_STILL 3.0f        // still threshold on the static-profile deviation (RMS z-score vs empty room)
+
+// ---- PERIMETER mode (all units must share these) ---------------------------
+// Group passphrase: units only accept frames tagged with the key derived from it, so other
+// people's units don't join your perimeter. CHANGE IT (any text, 8+ chars).
+// It authenticates frames (SipHash tag); it does not encrypt them or stop replays.
+#define CFG_PERIM_GROUP "change-me-jmscnc"
+#define CFG_PERIM_CHANNEL 1      // fixed channel for every unit (1..13)
+#define CFG_PERIM_BEACON_HZ 5    // beacons per second per unit (each one is a CSI probe). 2..20
+#define CFG_PERIM_LOW_POWER 0    // 1: 80 MHz CPU, 2 Hz beacons, 1 s summaries, LED off (node/helper)
+#define CFG_PERIM_K 3.0f         // per-link threshold, log-sd units above the link's own baseline
+// Battery voltage on the nodes: ADC pin with a resistor divider (e.g. GPIO35 + 2x100k = 2.0).
+// -1 = not measured (shows "--").
+#define CFG_NODE_VBAT_PIN -1
+#define CFG_NODE_VBAT_DIVIDER 2.0f

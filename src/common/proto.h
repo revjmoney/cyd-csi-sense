@@ -8,12 +8,13 @@
 
 namespace csi {
 
-#define CSI_SENSE_VERSION "0.1.0"
+#define CSI_SENSE_VERSION "0.2.0"
 #define CSI_SENSE_ATTRIB "CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com)"
 
-enum FieldMode : uint8_t { MODE_ROUTER = 0, MODE_HOTSPOT = 1, MODE_STANDALONE = 2, MODE_COUNT };
+enum FieldMode : uint8_t { MODE_ROUTER = 0, MODE_HOTSPOT = 1, MODE_STANDALONE = 2, MODE_PERIMETER = 3, MODE_COUNT };
 inline const char* modeName(uint8_t m) {
-    return m == MODE_ROUTER ? "ROUTER" : m == MODE_HOTSPOT ? "HOTSPOT" : m == MODE_STANDALONE ? "STANDALONE" : "?";
+    return m == MODE_ROUTER ? "ROUTER" : m == MODE_HOTSPOT ? "HOTSPOT" : m == MODE_STANDALONE ? "STANDALONE"
+         : m == MODE_PERIMETER ? "PERIMETER" : "?";
 }
 // link labels depend on the mode: in STANDALONE link 1 is CYD->helper (the CYD transmits)
 inline const char* linkLabel(int id, uint8_t mode) {

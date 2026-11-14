@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "perim_base.h"
 
 using namespace csi;
 
@@ -43,6 +44,7 @@ static volatile bool s_hlpNew = false;
 static uint16_t s_hlpLastBin = 0xffff;
 
 static bool s_joined = false, s_softAp = false;
+static uint8_t s_bootMode = 0;
 static bool s_hunting = false;
 static uint32_t s_lastApPktMs = 0;
 static volatile bool s_rebaseline = false;
@@ -472,8 +474,64 @@ static void radioUp() {
     MDNS.addService("http", "tcp", 80);
 }
 
+// PERIMETER: the base runs the perimeter node + map; this task feeds the shared Snapshot
+static void perimSnapTask(void*) {
+    static perim::PerimMap m;  // ~3 KB, keep it off the stack
+    TickType_t last = xTaskGetTickCount();
+    uint32_t lastP = 0;
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(200));
+        uint32_t now = millis();
+        perimCopy(m);
+        const perim::ContactEst& c = m.contact;
+        Snapshot sn = {};
+        uint32_t calMs = perim::PerimLink::kWarmMs + perim::PerimLink::kCalMs;
+        sn.calibPct = now < calMs + 3000 ? (int)(now * 100 / (calMs + 3000)) : 100;
+        sn.state = sn.calibPct < 100 ? Presence::Calibrating : c.active ? Presence::Moving : Presence::Empty;
+        sn.motionLevel = (int)(c.strength * 50 > 255 ? 255 : c.strength * 50);
+        sn.contact = c.active;
+        sn.contactAgeMs = c.active ? now - c.sinceMs : 0;
+        sn.strength = c.strength;
+        sn.trend = c.trend;
+        sn.contactLink = -1;
+        sn.zone = -1;
+        sn.bpm = 0;
+        sn.mode = S.mode;
+        sn.channel = radioChannel();
+        sn.softAp = s_softAp;
+        sn.helperSeen = m.nodeCount() > 1;
+        sn.csiSeen = radioCsiSeen();
+        sn.csiDropped = radioCsiDropped();
+        sn.uptimeS = now / 1000;
+        portENTER_CRITICAL(&s_snapMux);
+        s_snap = sn;
+        portEXIT_CRITICAL(&s_snapMux);
+        s_motionHist[s_motionHead] = (uint8_t)(sn.motionLevel > 255 ? 255 : sn.motionLevel);
+        s_motionHead = (s_motionHead + 1) % (int)sizeof(s_motionHist);
+        if (s_motionN < (int)sizeof(s_motionHist)) s_motionN++;
+        if (S.csvMode && now - lastP >= 1000) {
+            lastP = now;
+            Serial.printf("P,%u,%d,%.0f,%.0f,%d,%.2f,%d,%d,%d\n", (unsigned)now, c.active, c.x, c.y, c.trend, c.strength,
+                          c.nLinks, m.nodeCount(), m.linkCount());
+        }
+    }
+}
+
 void engineBegin() {
     settingsLoad(S);
+    s_bootMode = S.mode;
+    if (S.mode == MODE_PERIMETER) {
+        S.channel = CFG_PERIM_CHANNEL;
+        s_zoneMux = xSemaphoreCreateMutex();
+        if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
+        zonesLoad();
+        radioUp();  // dashboard soft-AP on the perimeter channel
+        perimBegin();
+        Serial.printf("[cyd] PERIMETER base id %04X group %08X ch %u\n", perimSelfId(), (unsigned)perimGroupId(),
+                      (unsigned)CFG_PERIM_CHANNEL);
+        xTaskCreatePinnedToCore(perimSnapTask, "psnap", 4096, nullptr, 4, nullptr, 1);
+        return;
+    }
     s_links = new LinkTracker[kNumLinks];
     s_zoneMux = xSemaphoreCreateMutex();
     if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
@@ -496,6 +554,10 @@ void settingsApplyLive() {
 }
 
 void settingsApplyRestart() {
+    uint8_t bootMode = s_bootMode;
+    if (S.mode == MODE_PERIMETER) S.channel = CFG_PERIM_CHANNEL;
+    else if (bootMode == MODE_PERIMETER && S.channel == CFG_PERIM_CHANNEL)
+        S.channel = S.mode == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : CFG_WIFI_CHANNEL;
     S.cfgId++;
     if (s_haveHelper) for (int i = 0; i < 6; i++) S.helperMac[i] = s_helperMac[i];
     settingsSave(S);
@@ -513,7 +575,10 @@ void settingsApplyRestart() {
     ESP.restart();
 }
 
-void engineRebaseline() { s_rebaseline = true; }
+void engineRebaseline() {
+    if (S.mode == MODE_PERIMETER) perimRebaseline();
+    else s_rebaseline = true;
+}
 
 bool engineHasIp(char* out, int n) {
     if (s_joined) { snprintf(out, n, "%s", WiFi.localIP().toString().c_str()); return true; }
@@ -530,10 +595,10 @@ void engineSerialCommand(const char* line) {
     else if (!strncmp(line, "label ", 6)) { strncpy(s_label, line + 6, sizeof(s_label) - 1); s_label[sizeof(s_label) - 1] = 0; }
     else if (!strcmp(line, "label")) s_label[0] = 0;
     else if (!strcmp(line, "rebaseline")) engineRebaseline();
-    else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; S.channel = v == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : S.channel; settingsApplyRestart(); }
+    else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; S.channel = v == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : v == MODE_PERIMETER ? CFG_PERIM_CHANNEL : S.channel; settingsApplyRestart(); }
     else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsApplyRestart(); }
     else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); zonesClear(); ESP.restart(); }
-    else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2 | chan <1-13> | factory");
+    else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | factory");
 }
 
 }  // namespace app

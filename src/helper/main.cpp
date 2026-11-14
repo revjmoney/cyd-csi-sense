@@ -11,6 +11,9 @@
 //     CYD answers with ESP-NOW so CYD->helper is measured too
 //   * captures CSI itself and ships compact 10 Hz features (26 numbers) to the CYD inside
 //     every ESP-NOW packet
+//   * PERIMETER (mode 3, or always in the "node" build): becomes a perimeter node: auto-joins
+//     other units on CFG_PERIM_CHANNEL, scores every neighbour link and relays summaries
+//     toward the CYD base (see src/common/perimeter.h)
 // The ping session and ESP-NOW setup are adapted from Espressif esp-csi (Apache-2.0),
 // see src/common/csi_radio.cpp and NOTICE.md.
 #include <Arduino.h>
@@ -20,6 +23,7 @@
 #include "app_config.h"
 #include "csi_dsp.h"
 #include "csi_radio.h"
+#include "perim_node.h"
 #include "proto.h"
 #include "sensing.h"
 #include "settings.h"
@@ -42,6 +46,13 @@ static bool s_csv = false;
 static volatile uint32_t s_cfgRx = 0;
 static volatile bool s_restart = false;
 
+#ifdef CSI_NODE_ONLY
+static constexpr bool kNodeBuild = true;
+#else
+static constexpr bool kNodeBuild = false;
+#endif
+static bool s_perim = false;
+
 static int linkFilter(const uint8_t* mac) {
     if (!s_haveSrc) return -1;
     for (int i = 0; i < 6; i++) if (mac[i] != s_srcMac[i]) return -1;
@@ -59,6 +70,7 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
     CydCfg c;
     memcpy(&c, data, sizeof(c));
     if (c.magic != kMagic || c.type != MSG_CYD_CFG || c.ver != kProtoVer) return;
+    if (kNodeBuild) return;  // a dedicated perimeter node never leaves PERIMETER
     s_cfgRx++;
     if (memcmp(S.cydMac, mac, 6) != 0) {
         memcpy(S.cydMac, mac, 6);
@@ -190,7 +202,22 @@ static void txTask(void*) {
     }
 }
 
+static void printPerimStatus() {
+    perim::NodeStats st = perim::nodeStats();
+    Serial.printf("[node] %s id=%04X group=%08X ch=%u hops=%s nbrs=%d vbat=%umV beacons=%u sum=%u relayed=%u "
+                  "rejected=%u csi=%u drop=%u%s\n",
+                  CSI_SENSE_VERSION, st.id, (unsigned)st.group, radioChannel(), st.hops == 0xff ? "?" : String(st.hops).c_str(),
+                  st.neighbors, st.vbatMv, (unsigned)st.beaconsTx, (unsigned)st.summariesTx, (unsigned)st.relayed,
+                  (unsigned)st.rejected, (unsigned)st.csi, (unsigned)st.dropped, CFG_PERIM_LOW_POWER ? " LOWPOWER" : "");
+    perim::LinkView lv[perim::kMaxNbr];
+    int n = perim::nodeLinks(lv, perim::kMaxNbr);
+    for (int i = 0; i < n; i++)
+        Serial.printf("[node]   link %04X->me score %.2f%s rssi %.0f %.1f/s hops %u vbat %u\n", lv[i].id, lv[i].score,
+                      lv[i].calibrated ? "" : " (calibrating)", lv[i].rssi, lv[i].rate, lv[i].hops, lv[i].vbat);
+}
+
 static void printStatus() {
+    if (s_perim) { printPerimStatus(); return; }
     char ap[18], cyd[18];
     macToStr(S.apBssid, ap);
     macToStr(S.cydMac, cyd);
@@ -218,8 +245,9 @@ static void handleSerial() {
         else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsSave(S); ESP.restart(); }
         else if (!strcmp(line, "csv on")) s_csv = true;
         else if (!strcmp(line, "csv off")) s_csv = false;
+        else if (!strcmp(line, "rebase") && s_perim) perim::nodeRebaseline();
         else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); ESP.restart(); }
-        else Serial.println("commands: status | mode 0|1|2 | tx <hz> | ping <hz> | chan <1-13> | csv on|off | factory");
+        else Serial.println("commands: status | mode 0|1|2|3 | rebase | tx <hz> | ping <hz> | chan <1-13> | csv on|off | factory");
     }
 }
 
@@ -229,6 +257,27 @@ void setup() {
     delay(200);
     Serial.printf("\n%s\nHELPER v%s  -  Spin the stock. Read the signal.\n", CSI_SENSE_ATTRIB, CSI_SENSE_VERSION);
     settingsLoad(S);
+    s_perim = kNodeBuild || S.mode == MODE_PERIMETER;
+    if (s_perim) {
+        // PERIMETER node: plain STA on the fixed channel, no AP join, no 100 Hz helper stream
+        Serial.printf("[node] PERIMETER node%s, channel %d\n", kNodeBuild ? " (node build)" : "", CFG_PERIM_CHANNEL);
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_STA);
+        WiFi.disconnect(false, false);
+        perim::NodeConfig nc;
+        nc.isBase = false;
+        nc.nodeBuild = kNodeBuild;
+        nc.channel = CFG_PERIM_CHANNEL;
+        nc.beaconHz = CFG_PERIM_BEACON_HZ;
+        nc.lowPower = CFG_PERIM_LOW_POWER;
+        nc.vbatPin = CFG_NODE_VBAT_PIN;
+        nc.vbatDivider = CFG_NODE_VBAT_DIVIDER;
+        nc.kSigma = CFG_PERIM_K;
+        nc.group = CFG_PERIM_GROUP;
+        perim::nodeBegin(nc, nullptr, nullptr, onEspNow);
+        printStatus();
+        return;
+    }
     radioUp();
     s_q = xQueueCreate(32, sizeof(RawCsi));
     radioCsiStart(s_q, linkFilter);
@@ -241,6 +290,13 @@ void setup() {
 
 void loop() {
     handleSerial();
+    if (s_perim) {  // LED: short blink every 2 s, fast blink while alone; off in low-power
+        if (!CFG_PERIM_LOW_POWER) {
+            bool alone = perim::nodeStats().neighbors == 0;
+            uint32_t ph = millis() % (alone ? 400 : 2000);
+            digitalWrite(kLedPin, ph < (alone ? 200 : 60));
+        }
+    }
     static uint32_t lastStat = 0;
     if (millis() - lastStat > 10000) { lastStat = millis(); printStatus(); }
     if (s_restart) {
