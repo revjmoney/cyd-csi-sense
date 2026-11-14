@@ -115,6 +115,43 @@ static void testPresence() {
     CHECK(fabsf(pe.out().bpmSmooth - 18.0f) < 1.5f);
 }
 
+// CONTACT + CLOSING/OPENING: disturbance ramps up, then down (signal strength, not distance)
+static void testContact() {
+    static LinkTracker links[kNumLinks];
+    for (auto& l : links) l.reset();
+    PresenceEngine pe;
+    Thresholds th;
+    uint32_t t = 0;
+    pe.begin(t, 30000);
+    auto step = [&](float motionAmp) {
+        for (int l = 0; l < kNumLinks; l++) {
+            Bin b;
+            b.count = 10;
+            float a = l == 2 ? motionAmp : motionAmp * 0.3f;  // link 2 most disturbed
+            for (int k = 0; k < kBands; k++) b.band[k] = 1.0f + 0.01f * (frand() - 0.5f) + a * (frand() - 0.5f);
+            for (int k = 0; k < kPdBands; k++) b.pd[k] = 0.01f * (frand() - 0.5f);
+            links[l].tick(&b, t);
+        }
+        pe.update(links, th, t);
+        t += 100;
+    };
+    for (int i = 0; i < 400; i++) step(0);
+    CHECK(!pe.out().contact);
+    int closing = 0;
+    for (int i = 0; i < 80; i++) { step(0.01f + 0.002f * i); closing += pe.out().contact && pe.out().trend == 1; }
+    printf("contact: %d strength %.2f trend %d link %d (closing ticks %d)\n", pe.out().contact, pe.out().strength,
+           pe.out().trend, pe.out().contactLink, closing);
+    CHECK(pe.out().contact);
+    CHECK(closing > 10);
+    CHECK(pe.out().contactLink == 2);
+    int opening = 0;
+    for (int i = 0; i < 60; i++) { step(0.17f - 0.0025f * i); opening += pe.out().contact && pe.out().trend == -1; }
+    printf("opening ticks %d\n", opening);
+    CHECK(opening > 10);
+    for (int i = 0; i < 150; i++) step(0);
+    CHECK(!pe.out().contact);
+}
+
 static void testZones() {
     static ZoneModel m;
     m.count = 3;
@@ -152,6 +189,7 @@ int main() {
     testHampel();
     testFftBreathing();
     testPresence();
+    testContact();
     testZones();
     printf(fails ? "\n%d FAILED\n" : "\nall host tests passed\n", fails);
     return fails ? 1 : 0;

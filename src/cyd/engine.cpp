@@ -315,8 +315,9 @@ static void pipelineTask(void*) {
             }
             zonesUnlock();
             if (S.csvMode)
-                Serial.printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f\n", (unsigned)now, presenceName(po.state), po.motionLevel,
-                              po.bpmSmooth, s_zr.zone, s_zr.confidence, po.drift);
+                Serial.printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f,%d,%d,%.2f,%d\n", (unsigned)now, presenceName(po.state),
+                              po.motionLevel, po.bpmSmooth, s_zr.zone, s_zr.confidence, po.drift, po.contact, po.trend,
+                              po.strength, po.contactLink);
         }
 
         // snapshot for UI / web
@@ -337,6 +338,11 @@ static void pipelineTask(void*) {
         sn.drift = po.drift;
         sn.driftWarn = s_driftWarn;
         sn.apMovedSinceLast = s_apMoved;
+        sn.contact = po.contact;
+        sn.contactAgeMs = po.contact ? now - po.contactSinceMs : 0;
+        sn.strength = po.strength;
+        sn.trend = po.trend;
+        sn.contactLink = po.contactLink;
         sn.zone = s_zr.zone;
         sn.zoneConf = s_zr.confidence;
         sn.mode = S.mode;

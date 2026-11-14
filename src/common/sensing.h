@@ -98,6 +98,14 @@ struct PresenceOut {
     float bpmSmooth = 0;
     int calibPercent = 0;
     float drift = 0;                  // max over links of LinkTracker::drift()
+    // CONTACT: disturbance rose above the empty-room baseline. Strength is signal disturbance
+    // relative to threshold (1.0 = threshold) - NOT distance, NOT bearing.
+    bool contact = false;
+    uint32_t contactSinceMs = 0;
+    float strength = 0;               // max over links of max(motion ratio, static-change ratio)
+    float strengthSlope = 0;          // per second, relative to the current strength level
+    int trend = 0;                    // +1 CLOSING (stronger), -1 OPENING (weaker), 0 steady
+    int contactLink = -1;             // most disturbed link: a rough "which side" hint only
     bool justCalibrated = false;      // true for the one update where the baseline froze
 };
 
@@ -113,6 +121,11 @@ private:
     uint32_t start_ = 0, baselineMs_ = 30000, lastMoveMs_ = 0, lastPresentMs_ = 0, emptySinceMs_ = 0;
     uint32_t lastBreathMs_ = 0;
     bool moving_ = false, calibrating_ = true, calibStarted_ = false;
+    static constexpr int kTrendN = 40;  // 4 s of strength at 10 Hz
+    float strHist_[kTrendN] = {};
+    int strHead_ = 0, strN_ = 0;
+    uint32_t lastContactMs_ = 0;
+    void updateContact(uint32_t nowMs);
     int ticks_ = 0;
 };
 

@@ -26,6 +26,12 @@ struct Snapshot {
     float drift;
     bool driftWarn;       // baseline wandered / AP (phone) moved since calibration
     bool apMovedSinceLast;// this session's baseline differs from the saved one for this AP
+    // CONTACT HUD (signal disturbance only: no range, no bearing)
+    bool contact;
+    uint32_t contactAgeMs;
+    float strength;       // 1.0 = threshold
+    int trend;            // +1 CLOSING (signal stronger), -1 OPENING (weaker), 0 steady
+    int contactLink;      // most disturbed link (rough sector hint)
     int zone;             // -1 none
     float zoneConf;
     uint8_t mode, channel;

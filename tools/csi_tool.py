@@ -12,7 +12,7 @@ Offline companion for CYD-CSI-SENSE.
 
 Log line formats written by the CYD (921600 baud):
   F,ms,link,rssi,rate,motion,dev,b0..b12,p0..p12,label   10 Hz per link
-  S,ms,state,level,bpm,zone,conf,drift                   1 Hz
+  S,ms,state,level,bpm,zone,conf,drift,contact,trend,strength,link   1 Hz
   CSI_DATA,...,"[i0,r0,i1,r1,...]"                       raw (esp-csi layout)
 """
 import argparse

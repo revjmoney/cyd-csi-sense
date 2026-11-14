@@ -33,7 +33,7 @@ class H(http.server.BaseHTTPRequestHandler):
             hist = [int(20 + 10 * math.sin(i / 6) + (45 if 60 < i < 85 else 0)) for i in range(120)]
             return self.send(json.dumps({
                 "state": "STILL", "level": 22, "calib": 100, "bpm": 15.8, "zone": 0, "zconf": 0.86,
-                "drift": False, "moved": False, "mode": "ROUTER", "channel": 6, "helper": True,
+                "drift": False, "moved": False, "contact": "--contact" in sys.argv, "trend": 1, "strength": 2.4, "clink": 2, "mode": "ROUTER", "channel": 6, "helper": True,
                 "links": [{"name": "AP>CYD", "fresh": True, "rate": 96, "rssi": -48, "ratio": 0.42, "dev": 1.6},
                           {"name": "AP>HLP", "fresh": True, "rate": 98, "rssi": -55, "ratio": 0.35, "dev": 1.2},
                           {"name": "HLP>CYD", "fresh": True, "rate": 100, "rssi": -41, "ratio": 0.51, "dev": 2.1}],

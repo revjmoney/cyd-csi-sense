@@ -77,7 +77,8 @@ int main(int argc, char** argv) {
             }
             const PresenceOut& po = pe.update(links, th, ms);
             if (ms % 1000 == 0 && !raw)
-                printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f\n", (unsigned)ms, presenceName(po.state), po.motionLevel, po.bpmSmooth, -1, 0.0, po.drift);
+                printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f,%d,%d,%.2f,%d\n", (unsigned)ms, presenceName(po.state), po.motionLevel,
+                       po.bpmSmooth, -1, 0.0, po.drift, po.contact, po.trend, po.strength, po.contactLink);
         }
     }
     return 0;

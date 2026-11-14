@@ -16,7 +16,7 @@ void setup() {
     Serial.begin(921600);
     delay(100);
     Serial.printf("\n# %s\n# CYD v%s - Spin the stock. Read the signal.\n", CSI_SENSE_ATTRIB, CSI_SENSE_VERSION);
-    Serial.println("# CSV: F,ms,link,rssi,rate,motion,dev,b0..b12,p0..p12,label | S,ms,state,level,bpm,zone,conf,drift");
+    Serial.println("# CSV: F,ms,link,rssi,rate,motion,dev,b0..b12,p0..p12,label | S,ms,state,level,bpm,zone,conf,drift,contact,trend,strength,link");
     boardInit(1, 40000000);
     ui::splash();
     uint32_t t0 = millis();

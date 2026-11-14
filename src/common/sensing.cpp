@@ -232,6 +232,15 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
         if (out_.ratio[l] > maxRatio) maxRatio = out_.ratio[l];
         if (out_.devRatio[l] > maxDev) maxDev = out_.devRatio[l];
     }
+    // strongest disturbance and the link carrying it (for CONTACT)
+    out_.strength = 0;
+    out_.contactLink = -1;
+    for (int l = 0; l < kNumLinks; l++) {
+        float v = out_.ratio[l] > out_.devRatio[l] ? out_.ratio[l] : out_.devRatio[l];
+        if (v > out_.strength) { out_.strength = v; out_.contactLink = l; }
+    }
+    updateContact(nowMs);
+
     int lvl = (int)(maxRatio * 50.0f);
     out_.motionLevel = lvl > 100 ? 100 : lvl;
 
@@ -284,6 +293,43 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
         if (!out_.breath.valid) out_.bpmSmooth = 0;
     }
     return out_;
+}
+
+void PresenceEngine::updateContact(uint32_t nowMs) {
+    strHist_[strHead_] = out_.strength;
+    strHead_ = (strHead_ + 1) % kTrendN;
+    if (strN_ < kTrendN) strN_++;
+    // least-squares slope of strength over the last 4 s (x in seconds)
+    if (strN_ >= 20) {
+        int n = strN_;
+        float xm = (n - 1) * 0.5f, sxx = 0, sxy = 0, ym = 0;
+        for (int i = 0; i < n; i++) ym += strHist_[(strHead_ - n + i + kTrendN) % kTrendN];
+        ym /= n;
+        for (int i = 0; i < n; i++) {
+            float y = strHist_[(strHead_ - n + i + kTrendN) % kTrendN];
+            sxx += (i - xm) * (i - xm);
+            sxy += (i - xm) * (y - ym);
+        }
+        float slopePerS = (sxy / sxx) * kTickHz;
+        out_.strengthSlope = slopePerS / (ym + 0.25f);  // relative change per second
+    } else {
+        out_.strengthSlope = 0;
+    }
+    // trend with a little hysteresis
+    float sl = out_.strengthSlope;
+    if (sl > 0.12f) out_.trend = 1;
+    else if (sl < -0.12f) out_.trend = -1;
+    else if (fabsf(sl) < 0.06f) out_.trend = 0;
+
+    // contact: disturbance above threshold on any link; held 5 s after it drops
+    if (out_.strength > 1.0f) {
+        if (!out_.contact) out_.contactSinceMs = nowMs;
+        out_.contact = true;
+        lastContactMs_ = nowMs;
+    } else if (out_.contact && nowMs - lastContactMs_ > 5000) {
+        out_.contact = false;
+    }
+    if (!out_.contact) out_.trend = 0;
 }
 
 // ---------------- Zones ----------------

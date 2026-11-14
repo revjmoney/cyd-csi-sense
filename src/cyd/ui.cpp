@@ -89,7 +89,30 @@ static uint16_t stateColor(Presence p) {
     }
 }
 
+static const char* trendName(int t) { return t > 0 ? "CLOSING" : t < 0 ? "OPENING" : "STEADY"; }
+
+// CONTACT HUD strip (every screen): red bar with the signal-strength trend and the busiest link.
+// Strength = disturbance vs the empty-room baseline. It is not range and not bearing.
+static bool contactStrip(const app::Snapshot& s) {
+    if (!s.contact) return false;
+    bool blink = (millis() / 300) & 1;
+    tft.fillRect(0, kTabH, 320, 16, blink || s.contactAgeMs > 3000 ? RED : rgb(140, 20, 15));
+    tft.setFont(&fonts::Font0);
+    tft.setTextColor(WHITE);
+    tft.setTextDatum(textdatum_t::middle_left);
+    char b[64];
+    snprintf(b, sizeof(b), "CONTACT  sig %s %s", trendName(s.trend), s.trend > 0 ? "^" : s.trend < 0 ? "v" : "-");
+    tft.drawString(b, 4, kTabH + 8);
+    tft.setTextDatum(textdatum_t::middle_right);
+    snprintf(b, sizeof(b), "%s x%.1f", s.contactLink >= 0 ? linkLabel(s.contactLink, s.mode) : "--", s.strength);
+    tft.drawString(b, 316, kTabH + 8);
+    return true;
+}
+
 static void statusLine(const app::Snapshot& s) {
+    static bool wasContact = false;
+    if (contactStrip(s)) { wasContact = true; return; }
+    if (wasContact) { wasContact = false; s_full = true; }
     tft.fillRect(0, kTabH, 320, 16, BG);
     tft.setFont(&fonts::Font0);
     tft.setTextDatum(textdatum_t::top_left);
@@ -210,6 +233,27 @@ static void drawMotion(const app::Snapshot& s) {
     app::zonesUnlock();
     tft.setTextColor(AMBER, BG);
     tft.drawString(b, 6, by + 18);
+    // CONTACT target box around the state + which link is disturbed (rough sector hint)
+    static bool boxShown = false;
+    if (s.contact) {
+        int bx = 2, byy = y - 4, bw = 200, bh = 30, c = 8;
+        uint16_t col = RED;
+        tft.drawFastHLine(bx, byy, c, col); tft.drawFastVLine(bx, byy, c, col);
+        tft.drawFastHLine(bx + bw - c, byy, c, col); tft.drawFastVLine(bx + bw - 1, byy, c, col);
+        tft.drawFastHLine(bx, byy + bh - 1, c, col); tft.drawFastVLine(bx, byy + bh - c, c, col);
+        tft.drawFastHLine(bx + bw - c, byy + bh - 1, c, col); tft.drawFastVLine(bx + bw - 1, byy + bh - c, c, col);
+        tft.setFont(&fonts::Font2);
+        tft.setTextDatum(textdatum_t::top_right);
+        tft.setTextColor(RED, BG);
+        snprintf(b, sizeof(b), "CONTACT %s", s.trend > 0 ? "CLOSING" : s.trend < 0 ? "OPENING" : "       ");
+        tft.drawString(b, 316, y + 4);
+        for (int l = 0; l < kNumLinks; l++)
+            if (l == s.contactLink) tft.drawRect(4, ly + l * 22 - 2, 92, 12, RED);
+        boxShown = true;
+    } else if (boxShown) {
+        boxShown = false;
+        s_full = true;
+    }
     if (s.driftWarn || s.apMovedSinceLast) {
         tft.fillRect(0, 222, 320, 18, RED);
         tft.setTextColor(WHITE);

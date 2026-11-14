@@ -117,6 +117,9 @@ PC unit tests for the DSP (no board needed): `test/host/run.sh`.
 - **Hotspot mode:** park the phone somewhere it won't be picked up. If it moves, you'll get the drift warning.
   Rebaseline.
 - Avoid metal shelves and microwaves right next to a board.
+- **Field / CONTACT use:** put the helper a few metres away, out in the direction you're watching (a doorway, a
+  path, the far side of a camp). The CYD-helper link line is the most sensitive "tripwire", so aim it across
+  where someone would walk in.
 
 ## Using it
 
@@ -125,6 +128,17 @@ PC unit tests for the DSP (no board needed): `test/host/run.sh`.
   steady stripes that ripple when someone moves.
 - **MOTION:** the state, a motion meter (the white mark is the threshold), per-link motion and static-change
   bars, breathing, and the zone.
+- **CONTACT HUD:** when the disturbance rises above the empty-room baseline on any link, a red **CONTACT** bar
+  appears under the tabs on every screen, and MOTION draws a red target box with the busiest link outlined. Next
+  to it: **CLOSING** (signal disturbance getting stronger over the last ~4 s), **OPENING** (getting weaker) or
+  nothing (steady), plus `x2.4` = disturbance relative to the threshold. This is **signal strength, not
+  distance**: someone walking along the link line or waving their arms up close also reads CLOSING. The link
+  label (AP>CYD, AP>HLP, HLP>CYD) is a rough "which side" hint, not a bearing. CONTACT holds 5 s after the
+  disturbance drops, and it stays on while someone is sitting still in the room (that is still a change from
+  the empty baseline). The dashboard shows the same banner.
+
+  ![CONTACT HUD render](docs/media/cyd-contact-render.png)
+  *Layout render with demo values, not a photo.*
 - **ZONES:** **+ZONE**, pick a name, then tap where it is on the map. Select it, then **REC**, go stand or sit
   there: 3 s countdown, then about 20 s of fingerprints. Repeat for each zone (2 or more). The current zone
   lights up green on the map, and only while someone is present.
@@ -141,7 +155,7 @@ The CYD prints (921600 baud):
 
 ```
 F,ms,link,rssi,rate,motion,dev,b0..b12,p0..p12,label   # 10 Hz per link (csv 1)
-S,ms,state,level,bpm,zone,conf,drift                   # 1 Hz
+S,ms,state,level,bpm,zone,conf,drift,contact,trend,strength,link   # 1 Hz
 CSI_DATA,...,"[imag,real,...]"                          # raw, esp-csi layout (csv 2)
 ```
 
@@ -164,6 +178,11 @@ python tools/csi_tool.py train room.log                         # offline zone a
   thin for breathing. Breathing needs a stream of about 15 packets a second or more.
 - **Breathing** only works sitting or lying still, near a link line, after about 26 s of no movement, and it can
   miss. It is not a medical device.
+- **CONTACT has no range and no bearing.** Coverage is roughly the area around the CYD-helper link (and the
+  router links, if any): a few metres either side of the line, and it varies a lot with antennas, walls and
+  placement. CLOSING/OPENING is the slope of disturbance strength, which usually rises as someone approaches
+  the link but can also rise for other reasons. True direction finding would need 2-3 helpers placed around
+  you and comparing which links light up, or phase-coherent arrays (a future idea, not built).
 - **One person.** Two people in the room mix their signatures.
 - **ESP32 CSI** comes from cheap radios with AGC. Gain jumps are normalised out, but a nearby microwave, Bluetooth
   speaker or a busy neighbour on the same channel adds noise.
@@ -210,6 +229,12 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
 15. [ ] HOTSPOT: set the hotspot SSID and password, SETUP > MODE HOTSPOT > APPLY. Both reboot and join the
     phone. Move the phone after calibrating: the drift banner should show.
 16. [ ] STANDALONE: SETUP > MODE STANDALONE > APPLY. HLP>CYD and CYD>HLP both alive, no router involved.
+
+**CONTACT**
+17. [ ] Calibrate empty with the helper ~3-4 m away. Walk toward the CYD-helper line: the red CONTACT bar shows,
+    the busiest link is outlined, and **CLOSING** shows while you approach. Walk away: **OPENING**, then the bar
+    clears about 5 s after you're out of range. Note roughly how far from the line it first triggered (report
+    it; it depends on your antennas and placement).
 
 ## Project layout
 

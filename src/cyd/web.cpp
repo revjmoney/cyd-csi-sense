@@ -26,11 +26,14 @@ static void sendState() {
     app::engineSnapshot(s);
     String o;
     o.reserve(1600);
-    char b[160];
+    char b[256];
     snprintf(b, sizeof(b), "{\"state\":\"%s\",\"level\":%d,\"calib\":%d,\"bpm\":%.1f,\"zone\":%d,\"zconf\":%.2f,"
-             "\"drift\":%s,\"moved\":%s,\"mode\":\"%s\",\"channel\":%u,\"helper\":%s,\"links\":[",
+             "\"drift\":%s,\"moved\":%s,\"mode\":\"%s\",\"channel\":%u,\"helper\":%s,",
              presenceName(s.state), s.motionLevel, s.calibPct, s.bpm, s.zone, s.zoneConf, s.driftWarn ? "true" : "false",
              s.apMovedSinceLast ? "true" : "false", modeName(s.mode), s.channel, s.helperSeen ? "true" : "false");
+    o += b;
+    snprintf(b, sizeof(b), "\"contact\":%s,\"trend\":%d,\"strength\":%.2f,\"clink\":%d,\"links\":[",
+             s.contact ? "true" : "false", s.trend, s.strength, s.contactLink);
     o += b;
     for (int l = 0; l < kNumLinks; l++) {
         snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"fresh\":%s,\"rate\":%.0f,\"rssi\":%.0f,\"ratio\":%.2f,\"dev\":%.2f}",
