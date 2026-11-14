@@ -34,4 +34,7 @@ void retroClear();
 void retroMascot(csi::bitbit::BitFb& f, int x, int y, uint32_t nowMs);
 void retroScanlineCrawl(csi::bitbit::BitFb& f, uint32_t nowMs);
 
+// Draw one frame of the tripwire stick-figure / alert-word sequence into retroFb().
+void retroTripSeq(uint32_t tMs);
+
 }  // namespace ui

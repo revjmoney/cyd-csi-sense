@@ -16,6 +16,7 @@
 #include "perim_base.h"
 #include "perim_node.h"
 #include "proto.h"
+#include "tripwire_anim.h"
 
 using namespace csi;
 using namespace csi::bitbit;
@@ -131,7 +132,10 @@ void retroBlit() {
     }
 }
 
-static const char* kAlert[3] = {"TRIPPED", "INTRUDER", "ALERT!!!"};
+void retroTripSeq(uint32_t tMs) {
+    if (!s_inited) nodeUiBegin();
+    csi::trip::seqFrame(s_fb, s_fa, s_fbto, tMs);
+}
 
 void nodeUiLoop() {
     if (!s_inited) nodeUiBegin();
@@ -145,9 +149,7 @@ void nodeUiLoop() {
     }
     uint32_t now = millis();
     static bool wasTrip = false;
-    static uint32_t tripSince = 0, alertFlip = 0;
-    static int alertI = 0;
-    static BitTrans lastTr = BT_GLITCH;
+    static uint32_t tripSince = 0;
 
     NodeStats st = nodeStats();
     LinkView lv[kMaxNbr];
@@ -162,23 +164,32 @@ void nodeUiLoop() {
         if (lv[i].rssi < 0) { rssiSum += lv[i].rssi; rssiN++; }
     }
     bool trip = peak > 1.0f;
-    if (trip && !wasTrip) {
-        retroCapture();
-        tripSince = now;
-        lastTr = (BitTrans)((lastTr + 1) % BT_COUNT);
-        // draw the alert frame into s_fb below, then present
-    }
-    if (!trip && wasTrip) {
-        retroCapture();
-        lastTr = BT_CRT;
-    }
+    bool untrip = !trip && wasTrip;
+    if (trip && !wasTrip) tripSince = now;
+    if (untrip) retroCapture();
     wasTrip = trip;
+
+    char line[32];
+
+    if (trip) {
+        // Stick-figure walk / catch / stumble, then every alert word blinks in
+        // and out with a varied transition. Display stays in motion the whole time.
+        retroTripSeq(now - tripSince);
+        csi::trip::chrome(s_fb, st.nodeNum);
+        retroBlit();
+        return;
+    }
+
+    // Leaving a trip: finish the CRT back to idle without overwriting the buffers.
+    if (!trip && retroBusy() && !untrip) {
+        retroBlit();
+        return;
+    }
 
     retroClear();
     // top brand
     fbText(s_fb, 2, 2, "JMSCNC", 1, true);
     fbHLine(s_fb, 0, kW, 11);
-    char line[32];
     if (st.nodeNum) snprintf(line, sizeof(line), "NODE %u", st.nodeNum);
     else snprintf(line, sizeof(line), "NODE --");
     fbText(s_fb, 2, 14, line, 2, true);
@@ -188,39 +199,32 @@ void nodeUiLoop() {
     snprintf(line, sizeof(line), "id %04X", st.id);
     fbText(s_fb, 90, 32, line, 1, true);
 
-    if (trip) {
-        if (now - alertFlip > 400) { alertFlip = now; alertI = (alertI + 1) % 3; }
-        bool blink = (now / 200) & 1;
-        fbFill(s_fb, 8, 44, 144, 28, blink);
-        fbText(s_fb, (kW - textW(kAlert[alertI], 2)) / 2, 50, kAlert[alertI], 2, !blink);
+    snprintf(line, sizeof(line), "NBRS %d", st.neighbors);
+    fbText(s_fb, 2, 46, line, 1, true);
+    snprintf(line, sizeof(line), "LINKS %d", nl);
+    fbText(s_fb, 70, 46, line, 1, true);
+    if (hot) {
+        snprintf(line, sizeof(line), "HOT %d", hot);
+        fbText(s_fb, 120, 46, line, 1, true);
     } else {
-        snprintf(line, sizeof(line), "NBRS %d", st.neighbors);
-        fbText(s_fb, 2, 46, line, 1, true);
-        snprintf(line, sizeof(line), "LINKS %d", nl);
-        fbText(s_fb, 70, 46, line, 1, true);
-        if (hot) {
-            snprintf(line, sizeof(line), "HOT %d", hot);
-            fbText(s_fb, 120, 46, line, 1, true);
-        } else {
-            fbText(s_fb, 120, 46, "QUIET", 1, true);
-        }
-        // signal bars from mean RSSI (-90..-30)
-        float r = rssiN ? rssiSum / rssiN : -90;
-        int segs = (int)((r + 90) / 10);
-        if (segs < 0) segs = 0;
-        if (segs > 6) segs = 6;
-        fbText(s_fb, 2, 58, "SIG", 1, true);
-        for (int i = 0; i < 6; i++) {
-            int bh = 3 + i * 2;
-            int x = 28 + i * 8, y = 68 - bh;
-            if (i < segs) fbFill(s_fb, x, y, 6, bh, true);
-            else fbFrame(s_fb, x, y, 6, bh);
-        }
-        // breathing "scope" of the peak score, LFD3K-SM style
-        int breath = 20 + (int)(18 * (0.5f + 0.5f * sinf(now / 400.0f)));
-        int fill = peak > 0 ? (int)(breath * (peak > 4 ? 1 : peak / 4)) : breath / 6;
-        fbBar(s_fb, 80, 60, 70, 8, fill);
+        fbText(s_fb, 120, 46, "QUIET", 1, true);
     }
+    // signal bars from mean RSSI (-90..-30)
+    float r = rssiN ? rssiSum / rssiN : -90;
+    int segs = (int)((r + 90) / 10);
+    if (segs < 0) segs = 0;
+    if (segs > 6) segs = 6;
+    fbText(s_fb, 2, 58, "SIG", 1, true);
+    for (int i = 0; i < 6; i++) {
+        int bh = 3 + i * 2;
+        int x = 28 + i * 8, y = 68 - bh;
+        if (i < segs) fbFill(s_fb, x, y, 6, bh, true);
+        else fbFrame(s_fb, x, y, 6, bh);
+    }
+    // breathing "scope" of the peak score, LFD3K-SM style
+    int breath = 20 + (int)(18 * (0.5f + 0.5f * sinf(now / 400.0f)));
+    int fill = peak > 0 ? (int)(breath * (peak > 4 ? 1 : peak / 4)) : breath / 6;
+    fbBar(s_fb, 80, 60, 70, 8, fill);
 
     uint32_t up = now / 1000;
     snprintf(line, sizeof(line), "UP %02u:%02u:%02u", (unsigned)(up / 3600), (unsigned)((up / 60) % 60),
@@ -232,10 +236,7 @@ void nodeUiLoop() {
     retroMascot(s_fb, mx, 110, now);
     fbText(s_fb, 110, 112, "CSI-SENSE", 1, true);
 
-    if (trip && tripSince == now) retroPresent(lastTr);
-    else if (!trip && lastTr == BT_CRT && !retroBusy() && s_trOn == false) {
-        // already handled
-    }
+    if (untrip) retroPresent(BT_CRT);
     // crawl is built into the blit (dim alternate rows)
     retroBlit();
 }

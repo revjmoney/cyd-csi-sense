@@ -1132,38 +1132,52 @@ void loop() {
         // 1-bit overlay of the same map, phosphor + scanlines, still animated
         using namespace csi::bitbit;
         BitFb& f = retroFb();
-        retroClear();
-        fbFrame(f, 0, 0, 160, 120);
-        fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
-        if (s_pm.waiting()) {
-            char wt[24];
-            snprintf(wt, sizeof(wt), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
-            fbText(f, 2, 12, wt, 1, true);
+        static bool wasContact = false;
+        static uint32_t contactSince = 0;
+        bool contact = s_h.contact;
+        if (contact && !wasContact) contactSince = millis();
+        bool lost = !contact && wasContact;
+        if (lost) retroCapture();
+        wasContact = contact;
+
+        if (contact) {
+            // Same stick-figure / alert-word sequence as a follower CYD node.
+            retroTripSeq(millis() - contactSince);
+            fbFill(f, 0, 0, 160, 12, false);
+            fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
+            fbHLine(f, 0, 160, 11);
+            retroBlit();
+        } else if (retroBusy() && !lost) {
+            retroBlit();
         } else {
-            fbText(f, 2, 12, perim::shapeName(s_pm.shape), 1, true);
-            fbText(f, 70, 12, "auto pos. approx.", 1, true);
+            retroClear();
+            fbFrame(f, 0, 0, 160, 120);
+            fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
+            if (s_pm.waiting()) {
+                char wt[24];
+                snprintf(wt, sizeof(wt), "waiting %d/%d", s_pm.readyCount(), s_pm.needCount());
+                fbText(f, 2, 12, wt, 1, true);
+            } else {
+                fbText(f, 2, 12, perim::shapeName(s_pm.shape), 1, true);
+                fbText(f, 70, 12, "auto pos. approx.", 1, true);
+            }
+            auto X = [&](float u) { return 4 + (int)(u * 100 / perim::kMapSize); };
+            auto Y = [&](float u) { return 22 + (int)(u * 90 / perim::kMapSize); };
+            for (int i = 0; i < s_h.nl; i++) {
+                int x0 = X(s_h.n[s_h.l[i].a].x), y0 = Y(s_h.n[s_h.l[i].a].y);
+                int x1 = X(s_h.n[s_h.l[i].b].x), y1 = Y(s_h.n[s_h.l[i].b].y);
+                fbLine(f, x0, y0, x1, y1, true);
+            }
+            for (int i = 0; i < s_h.nn; i++) {
+                int x = X(s_h.n[i].x), y = Y(s_h.n[i].y);
+                if (s_h.n[i].kind == 1) fbFill(f, x - 2, y - 2, 5, 5, true);
+                else if (s_h.n[i].kind == 3) fbFrame(f, x - 2, y - 2, 5, 5);
+                else fbFill(f, x - 1, y - 1, 3, 3, true);
+            }
+            retroMascot(f, 4 + (int)((millis() / 40) % 140), 112, millis());
+            if (lost) retroPresent(BT_CRT);
+            retroBlit();
         }
-        auto X = [&](float u) { return 4 + (int)(u * 100 / perim::kMapSize); };
-        auto Y = [&](float u) { return 22 + (int)(u * 90 / perim::kMapSize); };
-        for (int i = 0; i < s_h.nl; i++) {
-            int x0 = X(s_h.n[s_h.l[i].a].x), y0 = Y(s_h.n[s_h.l[i].a].y);
-            int x1 = X(s_h.n[s_h.l[i].b].x), y1 = Y(s_h.n[s_h.l[i].b].y);
-            fbLine(f, x0, y0, x1, y1, true);
-        }
-        for (int i = 0; i < s_h.nn; i++) {
-            int x = X(s_h.n[i].x), y = Y(s_h.n[i].y);
-            if (s_h.n[i].kind == 1) fbFill(f, x - 2, y - 2, 5, 5, true);
-            else if (s_h.n[i].kind == 3) fbFrame(f, x - 2, y - 2, 5, 5);
-            else fbFill(f, x - 1, y - 1, 3, 3, true);
-        }
-        if (s_h.contact) {
-            int x = X(s_h.cx), y = Y(s_h.cy);
-            fbFrame(f, x - 6, y - 6, 13, 13);
-            if ((millis() / 200) & 1) fbText(f, x - 16, y - 14, "LOCK", 1, true);
-        }
-        retroMascot(f, 4 + (int)((millis() / 40) % 140), 112, millis());
-        if (retroBusy()) retroBlit();
-        else retroBlit();
     } else {
         switch (s_scr) {
             case SCR_HUD: drawHud(s); break;

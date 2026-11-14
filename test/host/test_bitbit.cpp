@@ -41,7 +41,13 @@ int main() {
     CHECK(memcmp(O.p, B.p, fbBytes(32, 16)) == 0);
     fbTrans(O, A, B, BT_GLITCH, transMs(BT_GLITCH));
     CHECK(memcmp(O.p, B.p, fbBytes(32, 16)) == 0);
-    printf("bitbit: CRT and GLITCH land on the new frame, font and smooth ok\n");
+    fbTrans(O, A, B, BT_WIPE, transMs(BT_WIPE));
+    CHECK(memcmp(O.p, B.p, fbBytes(32, 16)) == 0);
+    fbTrans(O, A, B, BT_IRIS, transMs(BT_IRIS));
+    CHECK(memcmp(O.p, B.p, fbBytes(32, 16)) == 0);
+    fbTransDur(O, A, B, BT_PIXEL, 200, 200);
+    CHECK(memcmp(O.p, B.p, fbBytes(32, 16)) == 0);
+    printf("bitbit: CRT, GLITCH, WIPE, IRIS and fbTransDur land on the new frame, font and smooth ok\n");
     if (fails) { printf("%d bitbit test(s) FAILED\n", fails); return 1; }
     printf("all bitbit tests passed\n");
     return 0;

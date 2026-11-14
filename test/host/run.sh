@@ -13,6 +13,8 @@ $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/csi_dsp.cpp src/comm
 ./test/host/build/test_perimeter
 $CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/bitbit.cpp test/host/test_bitbit.cpp -o test/host/build/test_bitbit -lm
 ./test/host/build/test_bitbit
+$CXX -std=gnu++17 -O2 -Wall -Wextra -Isrc/common src/common/bitbit.cpp src/common/tripwire_anim.cpp test/host/test_tripwire.cpp -o test/host/build/test_tripwire -lm
+./test/host/build/test_tripwire
 # synthetic log generator for tools/csi_tool.py (optional)
 $CXX -std=gnu++17 -O2 -Isrc/common src/common/csi_dsp.cpp src/common/sensing.cpp test/host/sim_log.cpp -o test/host/build/sim_log -lm
 # PERIMETER MODE simulator (6-8 node ring + walker) for tools/make_media.py

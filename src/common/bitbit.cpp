@@ -152,7 +152,7 @@ void fbScanlines(BitFb& f, int phase) {
 }
 
 const char* transName(BitTrans t) {
-    static const char* k[] = {"CRT", "BLINDS", "PIXEL", "GLITCH"};
+    static const char* k[] = {"CRT", "BLINDS", "PIXEL", "GLITCH", "WIPE", "IRIS"};
     return t < BT_COUNT ? k[t] : "?";
 }
 
@@ -162,6 +162,8 @@ uint32_t transMs(BitTrans t) {
         case BT_BLINDS: return 2100;
         case BT_PIXEL: return 1640;
         case BT_GLITCH: return 1500;
+        case BT_WIPE: return 1200;
+        case BT_IRIS: return 1400;
         default: return 1500;
     }
 }
@@ -282,20 +284,64 @@ static void trGlitch(BitFb& out, const BitFb& a, const BitFb& b, int tau) {
     }
 }
 
-void fbTrans(BitFb& out, const BitFb& a, const BitFb& b, BitTrans t, uint32_t tauMs) {
+static void trWipe(BitFb& out, const BitFb& a, const BitFb& b, int tau) {
+    // Vertical bar sweeps left to right: B is revealed behind it.
+    const int dur = 1200;
+    int e = smooth(tau * 1024 / dur);
+    int xCut = e * out.w / 1024;
+    const int bar = 3;
+    fbClear(out, false);
+    for (int y = 0; y < out.h; y++) {
+        for (int x = 0; x < out.w; x++) {
+            if (x >= xCut && x < xCut + bar) fbSet(out, x, y, true);
+            else if (x < xCut) {
+                if (fbGet(b, x, y)) fbSet(out, x, y, true);
+            } else if (fbGet(a, x, y)) {
+                fbSet(out, x, y, true);
+            }
+        }
+    }
+}
+
+static void trIris(BitFb& out, const BitFb& a, const BitFb& b, int tau) {
+    // Circle of B grows from the centre, with a bright ring.
+    const int dur = 1400;
+    int e = smooth(tau * 1024 / dur);
+    int maxr = (out.w + out.h) / 2 + 2;
+    int r = e * maxr / 1024;
+    int cx = out.w / 2, cy = out.h / 2;
+    fbClear(out, false);
+    for (int y = 0; y < out.h; y++) {
+        for (int x = 0; x < out.w; x++) {
+            int dx = x - cx, dy = y - cy;
+            bool in = dx * dx + dy * dy <= r * r;
+            if (fbGet(in ? b : a, x, y)) fbSet(out, x, y, true);
+        }
+    }
+    if (r > 0) fbCircle(out, cx, cy, r, false);
+}
+
+void fbTransDur(BitFb& out, const BitFb& a, const BitFb& b, BitTrans t, uint32_t tauMs, uint32_t durMs) {
     if (!out.p || !a.p || !b.p) return;
-    uint32_t dur = transMs(t);
-    if (tauMs >= dur) {
+    uint32_t nat = transMs(t);
+    if (durMs == 0) durMs = nat;
+    if (tauMs >= durMs) {
         memcpy(out.p, b.p, fbBytes(out.w, out.h));
         return;
     }
-    int tau = (int)tauMs;
+    int tau = (int)(((uint64_t)tauMs * nat) / durMs);
     switch (t) {
         case BT_CRT: trCrt(out, a, b, tau); break;
         case BT_BLINDS: trBlinds(out, a, b, tau); break;
         case BT_PIXEL: trPixel(out, a, b, tau); break;
+        case BT_WIPE: trWipe(out, a, b, tau); break;
+        case BT_IRIS: trIris(out, a, b, tau); break;
         default: trGlitch(out, a, b, tau); break;
     }
+}
+
+void fbTrans(BitFb& out, const BitFb& a, const BitFb& b, BitTrans t, uint32_t tauMs) {
+    fbTransDur(out, a, b, t, tauMs, transMs(t));
 }
 
 }  // namespace bitbit

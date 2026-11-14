@@ -43,11 +43,13 @@ void fbBar(BitFb& f, int x, int y, int w, int h, int filled);  // frame + fill, 
 // blank every other row; phase 0 or 1 picks which, so a 1-pixel crawl is animated
 void fbScanlines(BitFb& f, int phase);
 
-enum BitTrans : uint8_t { BT_CRT = 0, BT_BLINDS = 1, BT_PIXEL = 2, BT_GLITCH = 3, BT_COUNT = 4 };
+enum BitTrans : uint8_t { BT_CRT = 0, BT_BLINDS = 1, BT_PIXEL = 2, BT_GLITCH = 3, BT_WIPE = 4, BT_IRIS = 5, BT_COUNT = 6 };
 const char* transName(BitTrans t);
 uint32_t transMs(BitTrans t);  // duration
 // Blend a into b over tau milliseconds. out, a, b must be the same size.
 void fbTrans(BitFb& out, const BitFb& a, const BitFb& b, BitTrans t, uint32_t tauMs);
+// Same, but the native transition is compressed into durMs (word blinks, snappy cuts).
+void fbTransDur(BitFb& out, const BitFb& a, const BitFb& b, BitTrans t, uint32_t tauMs, uint32_t durMs);
 
 // Murmur-style mix, same constants as LFD3K-SM panel_render / idle_show.
 uint32_t mix(uint32_t v);

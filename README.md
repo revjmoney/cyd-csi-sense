@@ -147,8 +147,14 @@ group key. Synthetic radio and CSI model: not measured data.*
   If the master disappears the remaining units elect a new one the same way; when the original comes back it
   reclaims the role. The master is the map sink and, if it is a CYD, runs the HUD and `cyd-csi.local`. A
   follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a 1-bit always-moving node screen
-  (number, links, neighbours, signal bars, uptime, a walking-bug mascot). When a tripwire trips it flashes
-  **TRIPPED / INTRUDER / ALERT!!!** with CRT / blinds / pixel / glitch transitions borrowed from LFD3K-SM.
+  (number, links, neighbours, signal bars, uptime, a walking-bug mascot). When a tripwire trips, a stick
+  figure walks in, its shin catches a taut string between two posts, the string bows and vibrates with the
+  leg, and the figure stumbles. Then each alert word blinks in and out with a varied transition (CRT, blinds,
+  pixel, glitch, wipe, iris — never a hard cut), including **TRIPPED / INTRUDER / ALERT!!!** (English),
+  **ALARM!!!** (German), **ALERTA!!!** (Spanish), **EL WARNO**, and **DE LA ALARMO NO QUIETO!** (wrapped to
+  two lines). The switch between the figure and the text also uses a transition. The string then snaps back
+  and the loop repeats. The same sequence plays on the master's 1-bit retro theme when a contact is flagged.
+  A display-off command still blanks the panel.
 - **Node displays:** from the **master** CYD, **SETUP > SCREENS ON/OFF** (or the dashboard, or
   `display all on|off`) broadcasts a display-on/off command over ESP-NOW, saved on each node. Per-node toggles
   are on the dashboard slot list and `display <idhex> 0|1`.
@@ -201,12 +207,12 @@ neighbours and every link score.
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.3.0 (shape layouts, node numbers, master election, 1-bit node screen and themes):
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.3.1 (tripwire stick-figure alert, multilingual / joke word cycle, wipe / iris transitions):
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 26.2 % (85,912 B) | 56.1 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| cyd-node | 25.3 % (82,888 B) | 55.5 % of a 1.9 MB app partition (`min_spiffs`) |
+| cyd | 26.2 % (85,912 B) | 56.4 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| cyd-node | 25.3 % (82,880 B) | 55.7 % of a 1.9 MB app partition (`min_spiffs`) |
 | helper | 14.4 % (47,124 B) | 60.7 % |
 | node | 14.3 % (46,780 B) | 60.4 % |
 
@@ -214,8 +220,8 @@ The CYD allocates its big buffers on the heap only when needed: the HUD sprite (
 waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER. The 1-bit node / retro path
 uses a 160×120 work buffer, blit 2× onto the 320×240 panel.
 
-PC unit tests for the DSP and perimeter code (no board needed): `test/host/run.sh`. It also builds the
-simulators (`sim_log`, `sim_perimeter`).
+PC unit tests for the DSP, perimeter code and 1-bit tripwire sequence (no board needed): `test/host/run.sh`.
+It also builds the simulators (`sim_log`, `sim_perimeter`) and the tripwire frame renderer.
 
 ## Placement tips (they matter more than the code)
 
@@ -255,11 +261,11 @@ capped at **25 fps** and runs at the lowest task priority, below the CSI pipelin
 | ![setup](docs/media/cyd-setup-render.png) | ![hud](docs/media/cyd-hud-classic-render.png) | ![perimeter](docs/media/cyd-hud-perimeter-render.png) |
 | ![triangle](docs/media/cyd-hud-triangle-render.png) | ![square](docs/media/cyd-hud-square-render.png) | ![circle](docs/media/cyd-hud-circle-render.png) |
 | ![octagon](docs/media/cyd-hud-octagon-render.png) | ![retro](docs/media/cyd-hud-retro-render.png) | ![setup perim](docs/media/cyd-setup-perim-render.png) |
-| ![node idle](docs/media/cyd-node-idle-render.png) | ![node alert](docs/media/cyd-node-alert-render.png) |  |
+| ![node idle](docs/media/cyd-node-idle-render.png) | ![node alert](docs/media/cyd-node-alert-render.png) | ![stickman](docs/media/tripwire-stickman-render.png) |
 
 *All layout RENDERS with DEMO values (the original perimeter HUD shows the SIMULATED ring), not photos.
-Animations are shown as one frame; the node screens also have GIFs and frame strips in `docs/media/`.
-Auto-arrange positions are approximate.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
+Animations are shown as one frame; the node screens and the tripwire stickman also have GIFs, an upscaled
+MP4 and frame strips in `docs/media/`. Auto-arrange positions are approximate.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
 
 ## Using it
 
@@ -407,8 +413,10 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
     nodes the HUD shows waiting for nodes x/N.
 26. [ ] Numbers: the first unit up is node 1 / MASTER. Later units take 2, 3, … and keep that number after a
     reboot. Power off the master: another unit takes over; power it back: it reclaims master.
-27. [ ] On a follower CYD (`cyd-node`): the 1-bit node screen is always moving; walk a link and it flashes
-    TRIPPED / INTRUDER / ALERT!!!. SETUP > SCREENS OFF on the master blanks it; SCREENS ON brings it back.
+27. [ ] On a follower CYD (`cyd-node`): the 1-bit node screen is always moving; walk a link and the stick
+    figure walks into the tripwire, then TRIPPED / INTRUDER / ALERT!!! / ALARM!!! / ALERTA!!! / EL WARNO /
+    DE LA ALARMO NO QUIETO! each blink in and out with a transition (no hard cuts). SETUP > SCREENS OFF on
+    the master blanks it; SCREENS ON brings it back.
 28. [ ] THEME on the master: COLOR and RETRO 1-bit, with a CRT transition; it is still there after a reboot.
 29. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
 30. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
@@ -419,6 +427,7 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
 ```
 src/common/   portable DSP + sensing (csi_dsp, sensing), perimeter core (perimeter.*), radio,
               perimeter node runtime (perim_node.*), 1-bit drawing + transitions (bitbit.*, font5x7.h),
+              tripwire stick-figure sequence (tripwire_anim.*),
               settings, protocol
 src/cyd/      CYD firmware: engine, touch UI + HUD, perimeter base (perim_base.*), follower 1-bit
               node screen (node_ui.*), web dashboard, board init
@@ -427,7 +436,7 @@ web/          dashboard page (gzipped into the firmware at build time)
 include/      csi_config.example.h (copy to csi_config.h)
 test/host/    PC unit tests, synthetic log generator, perimeter ring simulator
 tools/        csi_tool.py (log/plot/raw/train), make_media.py, render_perimeter.py, demo_server.py,
-              render_cyd_mock.py, render_shapes.py
+              render_cyd_mock.py, render_shapes.py, render_tripwire.py
 docs/devlog/  dated build notes (TEASER / DEEPDIVE)
 docs/media/   diagrams, simulated plots, renders (each labelled)
 ```
