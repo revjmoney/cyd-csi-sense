@@ -103,6 +103,21 @@ bool Binner::poll(uint32_t nowMs, Bin& out) {
     return true;
 }
 
+bool LinkFrontEnd::push(const int8_t* buf, int len, bool fwi, float rssi, uint32_t nowMs) {
+    PacketFeatures f;
+    if (!extractLltf(buf, len, fwi, f)) return false;
+    float v[kLinkDims];
+    memcpy(v, f.band, sizeof(f.band));
+    memcpy(v + kBands, f.pd, sizeof(f.pd));
+    hampel_.apply(v);
+    memcpy(f.band, v, sizeof(f.band));
+    memcpy(f.pd, v + kBands, sizeof(f.pd));
+    binner_.add(f, rssi, nowMs);
+    last_ = f;
+    packets_++;
+    return true;
+}
+
 void fft(float* re, float* im, int n) {
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;

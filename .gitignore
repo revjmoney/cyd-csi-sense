@@ -8,8 +8,8 @@ test/host/build/
 *.elf
 *.map
 
-# Local secrets: copy include/config.example.h to include/config.h
-include/config.h
+# Local secrets: copy include/csi_config.example.h to include/csi_config.h
+include/csi_config.h
 
 # Python / data
 __pycache__/

@@ -100,8 +100,38 @@ bool LinkTracker::baselineFinish() {
         float sd = (float)sqrt(bp_[d].var());
         bpStd_[d] = sd < 0.01f ? 0.01f : sd;  // floor: a dead-quiet band must not explode z
     }
+    memcpy(calMean_, bpMean_, sizeof(calMean_));
     baselined_ = true;
     return true;
+}
+
+void LinkTracker::snapshot(BaselineSnap& o) const {
+    o.ok = baselined_;
+    o.motionMean = bmMean_;
+    o.motionStd = bmStd_;
+    memcpy(o.mean, bpMean_, sizeof(o.mean));
+    memcpy(o.sd, bpStd_, sizeof(o.sd));
+}
+
+float LinkTracker::profileDistance(const BaselineSnap& b) const {
+    if (!baselined_ || !b.ok) return 0;
+    float acc = 0;
+    for (int d = 0; d < kLinkDims; d++) {
+        float sd = bpStd_[d] > b.sd[d] ? bpStd_[d] : b.sd[d];
+        float z = (bpMean_[d] - b.mean[d]) / sd;
+        acc += z * z;
+    }
+    return sqrtf(acc / kLinkDims);
+}
+
+float LinkTracker::drift() const {
+    if (!baselined_) return 0;
+    float acc = 0;
+    for (int d = 0; d < kLinkDims; d++) {
+        float z = (bpMean_[d] - calMean_[d]) / bpStd_[d];
+        acc += z * z;
+    }
+    return sqrtf(acc / kLinkDims);
 }
 
 void LinkTracker::adapt(float alpha) {
@@ -147,6 +177,7 @@ void PresenceEngine::begin(uint32_t nowMs, uint32_t baselineMs) {
 
 const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& th, uint32_t nowMs) {
     ticks_++;
+    out_.justCalibrated = false;
     if (calibrating_) {
         if (!calibStarted_) {
             for (int l = 0; l < kNumLinks; l++) links[l].baselineStart();
@@ -164,12 +195,16 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
             return out_;
         }
         calibrating_ = false;
+        out_.justCalibrated = true;
         out_.calibPercent = 100;
         out_.state = Presence::Empty;
         emptySinceMs_ = nowMs;
     }
 
     float maxRatio = 0, maxDev = 0;
+    out_.drift = 0;
+    for (int l = 0; l < kNumLinks; l++)
+        if (links[l].fresh() && links[l].drift() > out_.drift) out_.drift = links[l].drift();
     for (int l = 0; l < kNumLinks; l++) {
         LinkTracker& k = links[l];
         out_.ratio[l] = out_.devRatio[l] = 0;

@@ -77,6 +77,22 @@ private:
     double rssiSum_ = 0;
 };
 
+// ---- One link's front end: raw CSI packet -> features -> Hampel -> 10 Hz bins -----
+class LinkFrontEnd {
+public:
+    // returns false if the packet was unusable
+    bool push(const int8_t* buf, int len, bool firstWordInvalid, float rssi, uint32_t nowMs);
+    bool poll(uint32_t nowMs, Bin& out) { return binner_.poll(nowMs, out); }
+    const PacketFeatures& last() const { return last_; }
+    uint32_t packets() const { return packets_; }
+    uint32_t outliers() const { return hampel_.replacedTotal(); }
+private:
+    Hampel<kLinkDims, 7> hampel_;
+    Binner binner_{100};
+    PacketFeatures last_{};
+    uint32_t packets_ = 0;
+};
+
 // ---- Running stats helpers ----------------------------------------------------
 struct Welford {
     double n = 0, mean = 0, m2 = 0;

@@ -21,6 +21,14 @@ constexpr int kZoneDims = kNumLinks * kLinkDims;
 enum class Presence : uint8_t { Calibrating, Empty, Still, Moving };
 const char* presenceName(Presence p);
 
+// A link's empty-room reference, saved per access point so a known spot reloads fast
+// and a moved phone / router is noticed.
+struct BaselineSnap {
+    uint8_t ok = 0;
+    float motionMean = 0, motionStd = 0;
+    float mean[kLinkDims] = {}, sd[kLinkDims] = {};
+};
+
 class LinkTracker {
 public:
     void reset();
@@ -43,6 +51,11 @@ public:
     float baseMotionMean() const { return bmMean_; }
     float baseMotionStd() const { return bmStd_; }
     void adapt(float alpha);
+    void snapshot(BaselineSnap& out) const;
+    // RMS z-distance between our current empty-room profile and another one
+    float profileDistance(const BaselineSnap& other) const;
+    // how far the adaptive baseline has wandered since calibration (RMS z)
+    float drift() const;
 
     // series access (oldest -> newest), dim 0..25 (13 amp bands then 13 pd bands)
     int filled() const { return filled_; }
@@ -63,7 +76,7 @@ private:
     bool collecting_ = false, baselined_ = false;
     Welford bm_, bp_[kLinkDims];
     float bmMean_ = 0, bmStd_ = 0;
-    float bpMean_[kLinkDims] = {}, bpStd_[kLinkDims] = {};
+    float bpMean_[kLinkDims] = {}, bpStd_[kLinkDims] = {}, calMean_[kLinkDims] = {};
     const float* at(int ago) const { return hist_[(head_ - 1 - ago + kHist) % kHist]; }
 };
 
@@ -81,6 +94,8 @@ struct PresenceOut {
     BreathResult breath;              // valid only when trustworthy
     float bpmSmooth = 0;
     int calibPercent = 0;
+    float drift = 0;                  // max over links of LinkTracker::drift()
+    bool justCalibrated = false;      // true for the one update where the baseline froze
 };
 
 class PresenceEngine {

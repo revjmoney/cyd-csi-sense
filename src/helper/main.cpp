@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
+// Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+//
+// Helper firmware for a plain ESP32 dev board (on a breakout / terminal board).
+//   * transmits ESP-NOW broadcasts at a fixed rate  -> helper->CYD link (measured by the CYD)
+//   * ROUTER / HOTSPOT: joins the AP and pings the gateway ~50..100x/s so the AP keeps
+//     sending reply frames (router->helper and router->CYD links), and stops a phone
+//     hotspot from dozing into power save
+//   * STANDALONE: runs its own soft-AP on a fixed channel, no outside WiFi needed; the
+//     CYD answers with ESP-NOW so CYD->helper is measured too
+//   * captures CSI itself and ships compact 10 Hz features (26 numbers) to the CYD inside
+//     every ESP-NOW packet
+// The ping session and ESP-NOW setup are adapted from Espressif esp-csi (Apache-2.0),
+// see src/common/csi_radio.cpp and NOTICE.md.
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+
+#include "app_config.h"
+#include "csi_dsp.h"
+#include "csi_radio.h"
+#include "proto.h"
+#include "sensing.h"
+#include "settings.h"
+
+using namespace csi;
+
+static constexpr int kLedPin = 2;
+static Settings S;
+static QueueHandle_t s_q;
+static volatile uint8_t s_srcMac[6];      // AP BSSID (router/hotspot) or CYD MAC (standalone)
+static volatile bool s_haveSrc = false;
+static LinkFrontEnd s_fe;
+static portMUX_TYPE s_binMux = portMUX_INITIALIZER_UNLOCKED;
+static Bin s_bin;
+static uint16_t s_binSeq = 0;
+static float s_rate = 0;
+static uint8_t s_flags = 0;
+static bool s_joined = false;
+static bool s_csv = false;
+static volatile uint32_t s_cfgRx = 0;
+static volatile bool s_restart = false;
+
+static int linkFilter(const uint8_t* mac) {
+    if (!s_haveSrc) return -1;
+    for (int i = 0; i < 6; i++) if (mac[i] != s_srcMac[i]) return -1;
+    return LINK_ROUTER_HELPER;  // "AP>HLP", or "CYD>HLP" in standalone
+}
+
+static void setSource(const uint8_t* mac) {
+    for (int i = 0; i < 6; i++) s_srcMac[i] = mac[i];
+    s_haveSrc = !macIsZero(mac);
+}
+
+// CYD -> helper settings / CSI packets (WiFi task: keep short)
+static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
+    if (len != (int)sizeof(CydCfg)) return;
+    CydCfg c;
+    memcpy(&c, data, sizeof(c));
+    if (c.magic != kMagic || c.type != MSG_CYD_CFG || c.ver != kProtoVer) return;
+    s_cfgRx++;
+    if (memcmp(S.cydMac, mac, 6) != 0) {
+        memcpy(S.cydMac, mac, 6);
+        if (S.mode == MODE_STANDALONE) setSource(mac);
+    }
+    if (c.cfgId == S.cfgId) return;
+    bool modeChange = c.mode != S.mode && c.mode < MODE_COUNT;
+    bool chanChange = c.channel != S.channel && c.channel >= 1 && c.channel <= 13 && !s_joined;
+    S.cfgId = c.cfgId;
+    if (c.mode < MODE_COUNT) S.mode = c.mode;
+    if (c.channel >= 1 && c.channel <= 13 && !s_joined) S.channel = c.channel;
+    if (!s_joined && !macIsZero(c.apBssid) && S.mode != MODE_STANDALONE) {
+        memcpy(S.apBssid, c.apBssid, 6);
+        setSource(c.apBssid);
+    }
+    if (c.pingHz >= 10 && c.pingHz <= 100) S.pingHz = c.pingHz;
+    s_restart = modeChange || chanChange;  // saved + applied from loop()
+}
+
+static bool joinAp(const char* ssid, const char* pass) {
+    if (!ssid || !*ssid) return false;
+    Serial.printf("[helper] joining AP (%s mode)...\n", modeName(S.mode));
+    WiFi.begin(ssid, pass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(100);
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[helper] join failed, continuing without it");
+        WiFi.disconnect(true, false);
+        return false;
+    }
+    S.channel = WiFi.channel();
+    memcpy(S.apBssid, WiFi.BSSID(), 6);
+    return true;
+}
+
+static void radioUp() {
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+    if (S.mode == MODE_STANDALONE) {
+        WiFi.mode(WIFI_AP_STA);
+        char ssid[20];
+        uint8_t m[6];
+        esp_read_mac(m, ESP_MAC_WIFI_STA);
+        snprintf(ssid, sizeof(ssid), "CSI-HLP-%02X%02X", m[4], m[5]);
+        WiFi.softAP(ssid, CFG_STANDALONE_AP_PASS, S.channel, 0, 1);
+        s_flags |= HF_SOFTAP;
+        if (!macIsZero(S.cydMac)) setSource(S.cydMac);
+    } else {
+        WiFi.mode(WIFI_STA);
+        const char* ssid = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_SSID : CFG_WIFI_SSID;
+        const char* pass = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_PASS : CFG_WIFI_PASS;
+        s_joined = joinAp(ssid, pass);
+        if (s_joined) {
+            s_flags |= HF_JOINED;
+            uint16_t hz = S.mode == MODE_HOTSPOT ? (S.pingHz < 50 ? 50 : S.pingHz) : S.pingHz;
+            if (radioPingStart((uint32_t)WiFi.gatewayIP(), hz)) s_flags |= HF_PINGING;
+        } else {
+            radioSetChannel(S.channel);
+        }
+        setSource(S.apBssid);
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);  // power save off: steady packet timing
+    if (!s_joined && S.mode != MODE_STANDALONE) radioSetChannel(S.channel);
+}
+
+static void processTask(void*) {
+    RawCsi r;
+    uint32_t lastRateMs = millis(), pk0 = 0;
+    for (;;) {
+        if (xQueueReceive(s_q, &r, pdMS_TO_TICKS(20)) == pdTRUE) {
+            s_fe.push(r.buf, r.len, r.fwi, r.rssi, r.ms);
+            if (s_csv) {  // esp-csi style CSI_DATA line (see NOTICE.md)
+                Serial.printf("CSI_DATA,%u,%02x:%02x:%02x:%02x:%02x:%02x,%d,%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,%u,128,%u,\"[",
+                              (unsigned)s_fe.packets(), r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5], r.rssi,
+                              r.rate, r.sigMode, r.mcs, r.cwb, 0, r.noise, r.channel, r.secondary, (unsigned)r.localTs, 0,
+                              (unsigned)r.ms, r.fwi);
+                for (int i = 0; i < 128; i++) Serial.printf(i ? ",%d" : "%d", r.buf[i]);
+                Serial.print("]\"\n");
+            }
+        }
+        uint32_t now = millis();
+        Bin b;
+        if (s_fe.poll(now, b)) {
+            portENTER_CRITICAL(&s_binMux);
+            s_bin = b;
+            s_binSeq++;
+            portEXIT_CRITICAL(&s_binMux);
+        }
+        if (now - lastRateMs >= 1000) {
+            s_rate = (s_fe.packets() - pk0) * 1000.0f / (now - lastRateMs);
+            pk0 = s_fe.packets();
+            lastRateMs = now;
+        }
+    }
+}
+
+static void txTask(void*) {
+    HelperFeat p = {};
+    p.magic = kMagic;
+    p.type = MSG_HELPER_FEAT;
+    p.ver = kProtoVer;
+    uint16_t lastBin = 0xffff;
+    uint32_t lastFresh = 0;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        uint16_t hz = S.txHz < 10 ? 10 : S.txHz > 200 ? 200 : S.txHz;
+        TickType_t period = pdMS_TO_TICKS(1000 / hz);
+        vTaskDelayUntil(&last, period ? period : 1);
+        Bin b;
+        uint16_t seq;
+        portENTER_CRITICAL(&s_binMux);
+        b = s_bin;
+        seq = s_binSeq;
+        portEXIT_CRITICAL(&s_binMux);
+        if (seq != lastBin) { lastBin = seq; lastFresh = millis(); }
+        p.mode = S.mode;
+        p.flags = s_flags | ((millis() - lastFresh < 500 && seq) ? HF_HAVE_BIN : 0);
+        p.seq++;
+        p.binSeq = seq;
+        p.count = b.count > 255 ? 255 : b.count;
+        p.rssi = (int8_t)b.rssi;
+        p.channel = radioChannel();
+        memcpy(p.apBssid, S.apBssid, 6);
+        p.pktRate = (uint16_t)s_rate;
+        for (int i = 0; i < kBands; i++) p.band[i] = q16(b.band[i]);
+        for (int i = 0; i < kPdBands; i++) p.pd[i] = q16(b.pd[i]);
+        radioEspNowBroadcast(&p, sizeof(p));
+        if ((p.seq & 0x3f) == 0) digitalWrite(kLedPin, !digitalRead(kLedPin));
+    }
+}
+
+static void printStatus() {
+    char ap[18], cyd[18];
+    macToStr(S.apBssid, ap);
+    macToStr(S.cydMac, cyd);
+    Serial.printf("[helper] %s  mode=%s ch=%u joined=%d ping=%d softap=%d tx=%uHz  rx-link %.1f pkt/s  "
+                  "seen=%u dropped=%u outliers=%u cfg-rx=%u  ap=%s cyd=%s\n",
+                  CSI_SENSE_VERSION, modeName(S.mode), radioChannel(), s_joined, radioPinging(), !!(s_flags & HF_SOFTAP),
+                  S.txHz, s_rate, (unsigned)radioCsiSeen(), (unsigned)radioCsiDropped(), (unsigned)s_fe.outliers(),
+                  (unsigned)s_cfgRx, ap, cyd);
+}
+
+static void handleSerial() {
+    static char line[64];
+    static int n = 0;
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c == '\r') continue;
+        if (c != '\n') { if (n < 63) line[n++] = c; continue; }
+        line[n] = 0;
+        n = 0;
+        int v;
+        if (!strcmp(line, "status")) printStatus();
+        else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; settingsSave(S); ESP.restart(); }
+        else if (sscanf(line, "tx %d", &v) == 1) { S.txHz = v; settingsSave(S); }
+        else if (sscanf(line, "ping %d", &v) == 1) { S.pingHz = v; settingsSave(S); ESP.restart(); }
+        else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsSave(S); ESP.restart(); }
+        else if (!strcmp(line, "csv on")) s_csv = true;
+        else if (!strcmp(line, "csv off")) s_csv = false;
+        else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); ESP.restart(); }
+        else Serial.println("commands: status | mode 0|1|2 | tx <hz> | ping <hz> | chan <1-13> | csv on|off | factory");
+    }
+}
+
+void setup() {
+    Serial.begin(921600);
+    pinMode(kLedPin, OUTPUT);
+    delay(200);
+    Serial.printf("\n%s\nHELPER v%s  -  Spin the stock. Read the signal.\n", CSI_SENSE_ATTRIB, CSI_SENSE_VERSION);
+    settingsLoad(S);
+    radioUp();
+    s_q = xQueueCreate(32, sizeof(RawCsi));
+    radioCsiStart(s_q, linkFilter);
+    radioPromiscuous(true);
+    if (!radioEspNowStart(onEspNow)) Serial.println("[helper] ESP-NOW init failed");
+    xTaskCreatePinnedToCore(processTask, "csi", 6144, nullptr, 5, nullptr, 1);
+    xTaskCreatePinnedToCore(txTask, "tx", 4096, nullptr, 6, nullptr, 1);
+    printStatus();
+}
+
+void loop() {
+    handleSerial();
+    static uint32_t lastStat = 0;
+    if (millis() - lastStat > 10000) { lastStat = millis(); printStatus(); }
+    if (s_restart) {
+        Serial.println("[helper] new mode/channel from the CYD, restarting");
+        settingsSave(S);
+        delay(100);
+        ESP.restart();
+    }
+    static uint32_t lastSave = 0;  // remember the CYD MAC / settings occasionally
+    if (millis() - lastSave > 60000) { lastSave = millis(); settingsSave(S); }
+    delay(5);
+}
