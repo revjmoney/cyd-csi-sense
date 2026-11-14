@@ -434,7 +434,7 @@ static void radioUp() {
     WiFi.setAutoReconnect(true);
     const char* ssid = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_SSID : S.mode == MODE_ROUTER ? CFG_WIFI_SSID : "";
     const char* pass = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_PASS : CFG_WIFI_PASS;
-    WiFi.mode(WIFI_AP_STA);
+    WiFi.mode(WIFI_STA);
     if (ssid && *ssid) {
         Serial.printf("[cyd] joining AP (%s mode) for the dashboard%s...\n", modeName(S.mode),
                       S.mode == MODE_HOTSPOT ? " and hotspot pings" : "");
@@ -444,7 +444,6 @@ static void radioUp() {
         s_joined = WiFi.status() == WL_CONNECTED;
     }
     if (s_joined) {
-        WiFi.mode(WIFI_STA);
         S.channel = WiFi.channel();
         if (macIsZero(S.apBssid)) memcpy(S.apBssid, WiFi.BSSID(), 6);
         if (S.mode == MODE_HOTSPOT) radioPingStart((uint32_t)WiFi.gatewayIP(), S.pingHz < 50 ? 50 : S.pingHz);
@@ -455,6 +454,8 @@ static void radioUp() {
         char apName[20];
         snprintf(apName, sizeof(apName), "CYD-CSI-%02X%02X", m[4], m[5]);
         uint8_t ch = S.channel >= 1 && S.channel <= 13 ? S.channel : 6;
+        WiFi.disconnect(false, false);
+        WiFi.mode(WIFI_AP_STA);
         s_softAp = WiFi.softAP(apName, CFG_STANDALONE_AP_PASS, ch, 0, 2);
         radioSetChannel(ch);
     }
