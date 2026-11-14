@@ -7,6 +7,7 @@
 #include <WebServer.h>
 
 #include "engine.h"
+#include "perim_base.h"
 #include "web_index_gz.h"
 
 using namespace csi;
@@ -69,12 +70,48 @@ static void sendWave() {
     s_srv.send(200, "application/json", o);
 }
 
+// PERIMETER map: nodes, links (score), contact estimate and trail, all in map units 0..1000
+static void sendPerim() {
+    static perim::PerimMap m;
+    String o;
+    char b[96];
+    if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
+    app::perimCopy(m);
+    uint32_t now = millis();
+    snprintf(b, sizeof(b), "{\"on\":true,\"base\":%u,\"nodes\":[", m.baseId);
+    o += b;
+    bool first = true;
+    for (auto& n : m.nodes) {
+        if (!n.used) continue;
+        snprintf(b, sizeof(b), "%s{\"id\":%u,\"x\":%d,\"y\":%d,\"v\":%u,\"h\":%u,\"age\":%u}", first ? "" : ",", n.id, n.x,
+                 n.y, n.vbat, n.hops, (unsigned)(n.lastMs ? (now - n.lastMs) / 1000 : 9999));
+        o += b;
+        first = false;
+    }
+    o += "],\"links\":[";
+    first = true;
+    for (auto& l : m.links) {
+        if (!l.used) continue;
+        snprintf(b, sizeof(b), "%s[%u,%u,%.2f]", first ? "" : ",", l.a, l.b, l.score(now));
+        o += b;
+        first = false;
+    }
+    const perim::ContactEst& c = m.contact;
+    snprintf(b, sizeof(b), "],\"c\":{\"on\":%s,\"x\":%.0f,\"y\":%.0f,\"t\":%d,\"s\":%.2f},\"trail\":[",
+             c.active ? "true" : "false", c.x, c.y, c.trend, c.strength);
+    o += b;
+    for (int i = 0; i < m.trailN; i++) { snprintf(b, sizeof(b), "%s[%.0f,%.0f]", i ? "," : "", m.trailX[i], m.trailY[i]); o += b; }
+    o += "]}";
+    s_srv.send(200, "application/json", o);
+}
+
 static volatile bool s_applyPending = false;
 
 void begin() {
     s_srv.on("/", HTTP_GET, sendIndex);
     s_srv.on("/api/state", HTTP_GET, sendState);
     s_srv.on("/api/wave", HTTP_GET, sendWave);
+    s_srv.on("/api/perim", HTTP_GET, sendPerim);
     s_srv.on("/api/rebaseline", HTTP_POST, [] { app::engineRebaseline(); s_srv.send(200, "application/json", "{\"ok\":true}"); });
     s_srv.on("/api/mode", HTTP_POST, [] {
         int m = s_srv.hasArg("m") ? s_srv.arg("m").toInt() : -1;
