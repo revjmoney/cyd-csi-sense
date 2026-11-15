@@ -2,7 +2,8 @@
 # CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com). GPL-3.0-or-later, see NOTICE.md.
 """Complexity gate: fail on any function with CCN > LIMIT that is not in the baseline.
 
-Existing hot spots are listed in .github/lizard-baseline.csv (file,function,ccn) and only
+Existing hot spots are listed in .github/lizard-baseline.txt (CSV: file,function,ccn; .txt because
+.gitignore drops *.csv) and only
 reported (a warning if one grew). Shrink or delete baseline rows as functions get split.
 
 Usage: lizard_gate.py LIZARD.csv BASELINE.csv [--limit 30] [--write-baseline]
