@@ -1,0 +1,34 @@
+# CYD-CSI-SENSE static analysis profile (used by .github/workflows/static.yml).
+# Runs on a clang-friendly copy of PlatformIO's compile_commands.json, see .github/scripts/clang_compiledb.py.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  performance-*,
+  readability-function-cognitive-complexity,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cert-err58-cpp,
+  -clang-analyzer-optin.*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-cplusplus.NewDeleteLeaks
+# Only report on project code: framework (Arduino-ESP32 / ESP-IDF / LovyanGFX) headers stay quiet.
+HeaderFilterRegex: '.*/(src|include)/.*'
+ExcludeHeaderFilterRegex: '.*/(\.pio|\.platformio|packages|framework-[^/]+)/.*|.*web_index_gz\.h'
+SystemHeaders: false
+WarningsAsErrors: ''
+FormatStyle: none
+CheckOptions:
+  - key: readability-function-cognitive-complexity.Threshold
+    value: 40
+  - key: readability-function-cognitive-complexity.IgnoreMacros
+    value: true
+  - key: bugprone-narrowing-conversions.WarnOnIntegerNarrowingConversion
+    value: false
+  - key: bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion
+    value: false

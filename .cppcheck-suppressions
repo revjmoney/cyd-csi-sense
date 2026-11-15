@@ -1,0 +1,13 @@
+# cppcheck suppressions for CYD-CSI-SENSE (used by .github/workflows/static.yml).
+# Only framework / generated headers are silenced. Project findings stay visible.
+missingIncludeSystem
+missingInclude:*/.platformio/*
+*:*/.platformio/*
+*:*/.pio/*
+*:*/framework-arduinoespressif32/*
+*:*/framework-espidf/*
+*:*/LovyanGFX/*
+*:src/cyd/web_index_gz.h
+# cppcheck cannot see Arduino's setup()/loop() or FreeRTOS task entry points being called
+unusedFunction
+checkersReport
