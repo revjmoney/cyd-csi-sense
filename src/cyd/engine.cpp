@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "csi_radio.h"
 #include "field_base.h"
 #include "out_gpio.h"
 #include "perim_base.h"
@@ -548,6 +549,7 @@ void engineBegin() {
         if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
         zonesLoad();
         radioUp();  // dashboard soft-AP on the perimeter channel
+        fieldInstall();  // field-test hooks on top of the map runtime (perim_base never includes field_base)
         perimBegin();
         Serial.printf("[cyd] PERIMETER base id %04X group %08X ch %u\n", perimSelfId(), (unsigned)perimGroupId(),
                       (unsigned)CFG_PERIM_CHANNEL);

@@ -5,6 +5,7 @@
 // when this unit is the elected master. Settings (shape, slots, theme, node displays)
 // are persisted in NVS.
 #pragma once
+#include "map_morph.h"
 #include "perimeter.h"
 
 namespace app {
@@ -12,7 +13,9 @@ namespace app {
 void perimBegin();                       // WiFi must already be up on CFG_PERIM_CHANNEL
 bool perimActive();
 bool perimIsMaster();
-void perimCopy(csi::perim::PerimMap& out);  // thread-safe copy for the UI / web
+// Thread-safe copy for the UI / web. disp (optional) gets the on-screen node positions
+// (the 1 s glide when the layout moves a node), copied under the same lock.
+void perimCopy(csi::perim::PerimMap& out, csi::perim::MapMorph* disp = nullptr);
 void perimPlace(uint16_t id, int x, int y); // manual freeform placement (saved)
 void perimAssignSlot(uint16_t id, int slot); // slot < 0 clears; saved
 void perimSetShape(csi::perim::LayoutShape s, int circleN = 0);
@@ -57,5 +60,19 @@ void perimLearnCancel();
 void perimSetRange(float rssi0At1m, float pathN, bool calibrated);
 // Lock-free-ish peek for the field module: runs fn under the map mutex.
 void perimWithMap(void (*fn)(csi::perim::PerimMap& m, void* ctx), void* ctx);
+
+// Field-test hooks. The field coordinator (field_base) sits on top of the map runtime and
+// registers these before perimBegin(), so perim_base never includes field_base (one-way
+// dependency, same pattern as perim_node's SummarySink / AlertSink). Any hook may be null.
+struct PerimFieldHooks {
+    void (*begin)();                                   // during perimBegin, before nodeBegin
+    // map task, every 500 ms while master, under the map mutex, after update() and the
+    // display glide tick; fills a PT_STATE and returns true when it should be flooded now
+    bool (*onMap)(csi::perim::PerimMap& m, const csi::perim::MapMorph& disp, uint32_t nowMs,
+                  csi::perim::PState& out);
+    void (*onLearnDone)(int nLinks);                   // map task, after a learn window ends
+    void (*queueOut)(int pin, uint8_t kind, bool activeLow, uint16_t mask);  // PC_OUT for this CYD
+};
+void perimSetFieldHooks(const PerimFieldHooks& h);
 
 }  // namespace app

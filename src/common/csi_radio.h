@@ -9,6 +9,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
+#include "radio_types.h"
+
 namespace csi {
 
 // One captured CSI packet, copied out of the WiFi task (keep it small: queue depth x size).
@@ -42,7 +44,7 @@ bool radioEspNowStart(esp_now_recv_cb_t cb);
 bool radioEspNowBroadcast(const void* data, size_t len);
 
 // passive beacon scan (keeps promiscuous mode, hops 1..13). Fills up to max APs, strongest first.
-struct ApSeen { uint8_t bssid[6]; char ssid[33]; uint8_t channel; int8_t rssi; };
+// (ApSeen is in radio_types.h)
 int radioBeaconScan(ApSeen* out, int max, uint32_t dwellMs = 220);
 
 }  // namespace csi

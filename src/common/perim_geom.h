@@ -99,5 +99,8 @@ int gridCellsOnSegment(const GridCfg& c, float x0, float y0, float x1, float y1,
 void gridAddLink(GridCell* cells, int nCells, const int* crossed, int nCrossed, float motionW, float occW);
 void gridTick(GridCell* cells, int n, uint32_t dtMs, float moveThr = 0.4f, float occThr = 0.3f);
 
+// Per-link "learn empty area" threshold: quiet peak x sens x margin, clamped to 1..12.
+float learnThreshold(float quietPeak, float sens, float margin = 1.3f);
+
 }  // namespace perim
 }  // namespace csi

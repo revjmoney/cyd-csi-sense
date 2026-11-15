@@ -10,14 +10,18 @@
 #include <stdint.h>
 
 #include "field.h"
+#include "map_morph.h"
 #include "perimeter.h"
 
 namespace app {
 
+// Registers fieldBegin / fieldOnMap / fieldOnLearnDone / fieldQueueOut as the map runtime's
+// PerimFieldHooks (perim_base.h). Call before perimBegin(); perimBegin then calls fieldBegin.
+void fieldInstall();
 void fieldBegin();  // loads NVS ("field", "fieldcal"), logs BOOT
 // Called by the map task every 500 ms while master, under the map mutex. Fills a PT_STATE
 // to flood and returns true when it should go out now.
-bool fieldOnMap(csi::perim::PerimMap& m, uint32_t nowMs, csi::perim::PState& out);
+bool fieldOnMap(csi::perim::PerimMap& m, const csi::perim::MapMorph& disp, uint32_t nowMs, csi::perim::PState& out);
 void fieldOnLearnDone(int nLinks);
 void fieldQueueOut(int pin, uint8_t kind, bool activeLow, uint16_t mask);  // PC_OUT for this CYD
 void fieldLoop();  // UI thread: applies queued output config (NVS writes off the WiFi task)
@@ -59,6 +63,7 @@ struct FieldView {
     float wizSuggestM;       // suggested distance (tape if set, else est.)
     bool wizSuggestTape;
     char wizMsg[48];
+    int wizDropped;          // pairs that did not fit the wizard list (0 normally; shown + logged)
     int calSamples;
     float fitRssi0, fitN, fitRms;
     bool fitValid;
@@ -83,11 +88,15 @@ struct ReplayGeom {
     int nNodes;
     struct N { uint16_t id; int16_t x, y; uint8_t num; } nodes[csi::perim::kMaxNodes];
     int nLinks;
-    struct L { uint16_t a, b; } links[64];
+    struct L { uint16_t a, b; } links[csi::perim::kMaxLinks];  // every map link (was 64)
     uint32_t eventUpMs;
     uint32_t eventEpoch;
     uint16_t a, b;
 };
+static_assert(sizeof(ReplayGeom::links) / sizeof(ReplayGeom::links[0]) >= csi::perim::kMaxLinks,
+              "replay geometry must hold every map link");
+static_assert(sizeof(ReplayGeom::nodes) / sizeof(ReplayGeom::nodes[0]) >= csi::perim::kMaxNodes,
+              "replay geometry must hold every map node");
 // copies the frames (oldest first); returns frame count, 0 if none
 int fieldReplay(csi::field::HeatFrame* frames, int max, ReplayGeom& g, int* nCells);
 

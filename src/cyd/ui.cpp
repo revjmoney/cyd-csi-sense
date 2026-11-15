@@ -61,6 +61,7 @@ static uint32_t s_clrArmMs = 0;
 
 // copy of the base map (static: too big for the loop stack; shared by HUD, SLOTS and FIELD)
 perim::PerimMap s_pm;
+static perim::MapMorph* s_pmDisp;  // heap: on-screen node glide for the HUD (copied with s_pm)
 
 // setup / scan
 static bool s_scanOpen, s_slotsOpen = false;
@@ -660,14 +661,15 @@ static void buildHud(const app::Snapshot& s) {
     uint32_t now = millis();
     h.perimeter = s.mode == MODE_PERIMETER && app::perimActive();
     if (h.perimeter) {
-        app::perimCopy(s_pm);
+        if (!s_pmDisp) s_pmDisp = new perim::MapMorph;
+        app::perimCopy(s_pm, s_pmDisp);
         int idx[perim::kMaxNodes];
         for (int i = 0; i < perim::kMaxNodes; i++) {
             idx[i] = -1;
             const perim::MapNode& m = s_pm.nodes[i];
             if (!m.used) continue;
             idx[i] = h.nn;
-            int16_t px = m.hadPos ? m.dx : m.x, py = m.hadPos ? m.dy : m.y;
+            int16_t px = s_pmDisp->x(s_pm, i), py = s_pmDisp->y(s_pm, i);
             h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0),
                            !m.lost && m.lastMs && now - m.lastMs < 10000, m.vbat, m.hops, nullptr};
             if (m.lost) { h.lost++; h.n[h.nn - 1].lost = true; }
@@ -770,11 +772,11 @@ static uint8_t linkColor(float s) {
     return s < 0.9f ? H_GREY2 : s < 1.0f ? H_DAMBER : s < 2.0f ? H_ORANGE : s < 4.0f ? H_ORED : H_RED;
 }
 
-static void drawHudMap() {
-    const Hud& h = s_h;
-    uint32_t t = millis();
+// ---- HUD map, drawn in layers by drawHudMap ----
+
+// range-free reference rings around the map centre + corner ticks
+static void hudBackdrop() {
     s_hud.fillScreen(H_BG);
-    // grid: range-free reference rings around the map centre + corner ticks
     int cx = kHudW / 2, cy = kHudH / 2;
     s_hud.setColor(H_GRID);
     s_hud.drawCircle(cx, cy, 45);
@@ -787,182 +789,217 @@ static void drawHudMap() {
         s_hud.drawFastHLine(dx > 0 ? x0 : x0 - 9, y0, 10);
         s_hud.drawFastVLine(x0, dy > 0 ? y0 : y0 - 9, 10);
     }
-    auto drawGridCells = [&]() {
-        if (!h.perimeter || s_pm.view == perim::VIEW_LINKS || s_pm.nCells <= 0) return;
-        const perim::GridCfg& g = s_pm.grid;
-        uint32_t blink = (t / 220) & 1;
-        for (int i = 0; i < s_pm.nCells; i++) {
-            const perim::GridCell& c = s_pm.cells[i];
-            uint8_t col = H_GRID;
-            if (c.state == perim::CELL_MOVE) col = blink ? H_ORED : H_ORANGE;
-            else if (c.state == perim::CELL_OCCUPIED) col = H_DAMBER;
-            else if (s_pm.view == perim::VIEW_LINKS) continue;
-            else col = H_GRID;
-            if (c.state == perim::CELL_IDLE && s_pm.view == perim::VIEW_BOTH) {
-                // faint outline only
-            }
-            s_hud.setColor(col);
-            if (g.kind == perim::GRID_SQUARE) {
-                int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
-                while (d * d > perim::kMaxGridCells) d--;
-                float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
-                if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
-                if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
-                float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
-                int rx = hx(x0 + c.a * cw), ry = hy(y0 + c.b * ch);
-                int rw = hx(x0 + (c.a + 1) * cw) - rx, rh = hy(y0 + (c.b + 1) * ch) - ry;
-                if (rw < 2) rw = 2;
-                if (rh < 2) rh = 2;
-                if (c.state == perim::CELL_IDLE) s_hud.drawRect(rx, ry, rw, rh);
-                else s_hud.fillRect(rx, ry, rw, rh);
-            } else {
-                int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
-                int R = g.nRing < 1 ? 1 : (int)g.nRing;
-                while (W * R > perim::kMaxGridCells && R > 1) R--;
-                float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
-                                    fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
-                if (maxR < 1) maxR = 1;
-                float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
-                float a0 = (c.a / (float)W) * 2 * 3.14159265f;
-                float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
-                const int S = 5;
-                auto pt = [&](float rad, float ang, int& x, int& y) {
-                    x = hx(g.cx + rad * cosf(ang));
-                    y = hy(g.cy + rad * sinf(ang));
-                };
-                for (int s = 0; s < S; s++) {
-                    float t0 = a0 + (a1 - a0) * s / (float)S;
-                    float t1 = a0 + (a1 - a0) * (s + 1) / (float)S;
-                    int x0, y0, x1, y1, x2, y2, x3, y3;
-                    pt(r0, t0, x0, y0); pt(r0, t1, x1, y1);
-                    pt(r1, t1, x2, y2); pt(r1, t0, x3, y3);
-                    if (c.state == perim::CELL_IDLE) {
-                        s_hud.drawLine(x3, y3, x2, y2);
-                        s_hud.drawLine(x0, y0, x1, y1);
-                    } else {
-                        s_hud.fillTriangle(x0, y0, x1, y1, x2, y2);
-                        s_hud.fillTriangle(x0, y0, x2, y2, x3, y3);
-                    }
-                }
-            }
-        }
+}
+
+static void hudSquareCell(const perim::GridCfg& g, const perim::GridCell& c) {
+    int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
+    while (d * d > perim::kMaxGridCells) d--;
+    float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
+    if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
+    if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
+    float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
+    int rx = hx(x0 + c.a * cw), ry = hy(y0 + c.b * ch);
+    int rw = hx(x0 + (c.a + 1) * cw) - rx, rh = hy(y0 + (c.b + 1) * ch) - ry;
+    if (rw < 2) rw = 2;
+    if (rh < 2) rh = 2;
+    if (c.state == perim::CELL_IDLE) s_hud.drawRect(rx, ry, rw, rh);
+    else s_hud.fillRect(rx, ry, rw, rh);
+}
+
+static void hudPieCell(const perim::GridCfg& g, const perim::GridCell& c) {
+    int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
+    int R = g.nRing < 1 ? 1 : (int)g.nRing;
+    while (W * R > perim::kMaxGridCells && R > 1) R--;
+    float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
+                        fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
+    if (maxR < 1) maxR = 1;
+    float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
+    float a0 = (c.a / (float)W) * 2 * 3.14159265f;
+    float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
+    const int S = 5;
+    auto pt = [&](float rad, float ang, int& x, int& y) {
+        x = hx(g.cx + rad * cosf(ang));
+        y = hy(g.cy + rad * sinf(ang));
     };
-    drawGridCells();
-    // idle pulse from the base every 2.5 s (a heartbeat, not a sweep)
+    for (int s = 0; s < S; s++) {
+        float t0 = a0 + (a1 - a0) * s / (float)S;
+        float t1 = a0 + (a1 - a0) * (s + 1) / (float)S;
+        int x0, y0, x1, y1, x2, y2, x3, y3;
+        pt(r0, t0, x0, y0); pt(r0, t1, x1, y1);
+        pt(r1, t1, x2, y2); pt(r1, t0, x3, y3);
+        if (c.state == perim::CELL_IDLE) {
+            s_hud.drawLine(x3, y3, x2, y2);
+            s_hud.drawLine(x0, y0, x1, y1);
+        } else {
+            s_hud.fillTriangle(x0, y0, x1, y1, x2, y2);
+            s_hud.fillTriangle(x0, y0, x2, y2, x3, y3);
+        }
+    }
+}
+
+// grid cells (PERIMETER grid / both views): moving cells blink orange-red, occupied amber
+static void hudGridCells(const Hud& h, uint32_t t) {
+    if (!h.perimeter || s_pm.view == perim::VIEW_LINKS || s_pm.nCells <= 0) return;
+    const perim::GridCfg& g = s_pm.grid;
+    uint32_t blink = (t / 220) & 1;
+    for (int i = 0; i < s_pm.nCells; i++) {
+        const perim::GridCell& c = s_pm.cells[i];
+        uint8_t col = H_GRID;
+        if (c.state == perim::CELL_MOVE) col = blink ? H_ORED : H_ORANGE;
+        else if (c.state == perim::CELL_OCCUPIED) col = H_DAMBER;
+        else if (s_pm.view == perim::VIEW_LINKS) continue;
+        else col = H_GRID;
+        s_hud.setColor(col);
+        if (g.kind == perim::GRID_SQUARE) hudSquareCell(g, c);
+        else hudPieCell(g, c);
+    }
+}
+
+// idle pulse from the base every 2.5 s (a heartbeat, not a sweep)
+static void hudBasePulse(const Hud& h, uint32_t t) {
     for (int i = 0; i < h.nn; i++) {
         if (h.n[i].kind != 1) continue;
         int r = (t % 2500) / 18;
         if (r > 4 && r < 130) { s_hud.setColor(r < 70 ? H_DORANGE : H_OGLOW); s_hud.drawCircle(hx(h.n[i].x), hy(h.n[i].y), r); }
     }
-    // links: quiet = thin grey, disturbed = thick, amber -> red, with marching dots
-    // every measured or expected pair is a tripwire (edges + interior chords)
+}
+
+// links: quiet = thin grey, disturbed = thick, amber -> red, with marching dots
+// every measured or expected pair is a tripwire (edges + interior chords)
+static void hudLinks(const Hud& h, uint32_t t) {
     for (int i = 0; i < h.nl && !(h.perimeter && s_pm.view == perim::VIEW_GRID); i++) {
         const HudLink& L = h.l[i];
         int x0 = hx(h.n[L.a].x), y0 = hy(h.n[L.a].y), x1 = hx(h.n[L.b].x), y1 = hy(h.n[L.b].y);
         uint8_t c = linkColor(L.s);
         s_hud.setColor(c);
         s_hud.drawLine(x0, y0, x1, y1);
-        if (L.s >= 1.0f) {
-            s_hud.drawLine(x0 + 1, y0, x1 + 1, y1);
-            s_hud.drawLine(x0, y0 + 1, x1, y1 + 1);
-            float len = sqrtf((float)(x1 - x0) * (x1 - x0) + (float)(y1 - y0) * (y1 - y0));
-            int dots = (int)(len / 10);
-            float ph = (t % 600) / 600.0f;
-            s_hud.setColor(H_WHITE);
-            for (int d = 0; d < dots; d++) {
-                float u = (d + ph) / (dots ? dots : 1);
-                s_hud.fillRect(x0 + (int)(u * (x1 - x0)), y0 + (int)(u * (y1 - y0)), 2, 2);
-            }
+        if (!(L.s >= 1.0f)) continue;
+        s_hud.drawLine(x0 + 1, y0, x1 + 1, y1);
+        s_hud.drawLine(x0, y0 + 1, x1, y1 + 1);
+        float len = sqrtf((float)(x1 - x0) * (x1 - x0) + (float)(y1 - y0) * (y1 - y0));
+        int dots = (int)(len / 10);
+        float ph = (t % 600) / 600.0f;
+        s_hud.setColor(H_WHITE);
+        for (int d = 0; d < dots; d++) {
+            float u = (d + ph) / (dots ? dots : 1);
+            s_hud.fillRect(x0 + (int)(u * (x1 - x0)), y0 + (int)(u * (y1 - y0)), 2, 2);
         }
     }
-    // trail (oldest = darkest) and a direction arrow at the head
+}
+
+// trail (oldest = darkest) and a direction arrow at the head
+static void hudTrail(const Hud& h) {
     for (int i = 1; i < h.trN; i++) {
         s_hud.setColor(i < h.trN / 3 ? H_DRED : i < 2 * h.trN / 3 ? H_MRED : H_RED);
         s_hud.drawLine(hx(h.trX[i - 1]), hy(h.trY[i - 1]), hx(h.trX[i]), hy(h.trY[i]));
         s_hud.fillCircle(hx(h.trX[i]), hy(h.trY[i]), 1);
     }
-    if (h.contact && h.trN >= 4) {
-        float vx = h.trX[h.trN - 1] - h.trX[h.trN - 4], vy = h.trY[h.trN - 1] - h.trY[h.trN - 4];
-        float l = sqrtf(vx * vx + vy * vy);
-        if (l > 20) {
-            vx /= l; vy /= l;
-            int ax = hx(h.trX[h.trN - 1]) + (int)(vx * 16), ay = hy(h.trY[h.trN - 1]) + (int)(vy * 16);
-            s_hud.setColor(H_RED);
-            s_hud.fillTriangle(ax, ay, ax - (int)(vx * 7 - vy * 4), ay - (int)(vy * 7 + vx * 4), ax - (int)(vx * 7 + vy * 4),
-                               ay - (int)(vy * 7 - vx * 4));
-        }
+    if (!h.contact || h.trN < 4) return;
+    float vx = h.trX[h.trN - 1] - h.trX[h.trN - 4], vy = h.trY[h.trN - 1] - h.trY[h.trN - 4];
+    float l = sqrtf(vx * vx + vy * vy);
+    if (!(l > 20)) return;
+    vx /= l; vy /= l;
+    int ax = hx(h.trX[h.trN - 1]) + (int)(vx * 16), ay = hy(h.trY[h.trN - 1]) + (int)(vy * 16);
+    s_hud.setColor(H_RED);
+    s_hud.fillTriangle(ax, ay, ax - (int)(vx * 7 - vy * 4), ay - (int)(vy * 7 + vx * 4), ax - (int)(vx * 7 + vy * 4),
+                       ay - (int)(vy * 7 - vx * 4));
+}
+
+// a node's glyph by kind: base square, helper triangle, empty slot ring, node dot
+static void hudNodeGlyph(const HudNode& n, int i, int x, int y, uint32_t t) {
+    if (n.alive) {
+        int pr = 5 + (int)((t + i * 377) % 1200) / 200;  // breathing ring
+        s_hud.setColor(n.kind == 1 ? H_DORANGE : H_GREY2);
+        s_hud.drawCircle(x, y, pr);
     }
-    // nodes
+    if (n.kind == 1) { s_hud.setColor(H_AMBER); s_hud.fillRect(x - 4, y - 4, 9, 9); }
+    else if (n.kind == 2) { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillTriangle(x, y - 5, x - 5, y + 4, x + 5, y + 4); }
+    else if (n.kind == 3) { s_hud.setColor(H_GREY2); s_hud.drawCircle(x, y, 4); }
+    else { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillCircle(x, y, 3); }
+    bool sel = s_hp == HP_MOVE && i == s_hpSel;
+    if (sel || (s_hp == HP_PICK && (t / 300) & 1)) { s_hud.setColor(H_AMBER); s_hud.drawRect(x - 7, y - 7, 15, 15); }
+    if (n.lost && ((t / 250) & 1)) {  // NODE LOST: blinking red X, never drawn as a quiet node
+        s_hud.setColor(H_RED);
+        s_hud.drawLine(x - 6, y - 6, x + 6, y + 6);
+        s_hud.drawLine(x - 6, y + 6, x + 6, y - 6);
+    }
+}
+
+// label (name / "--" / "num/id") and battery voltage under a node
+static void hudNodeLabel(const HudNode& n, int x, int y) {
+    char lb[12];
+    if (n.label) snprintf(lb, sizeof(lb), "%s", n.label);
+    else if (n.kind == 3) snprintf(lb, sizeof(lb), "--");
+    else {
+        int mi = s_pm.findNode(n.id);
+        uint8_t nn = (mi >= 0) ? s_pm.nodes[mi].nodeNum : 0;
+        if (nn) snprintf(lb, sizeof(lb), "%u/%02X", nn, n.id & 0xff);
+        else snprintf(lb, sizeof(lb), "%02X", n.id & 0xff);
+    }
+    s_hud.setTextColor(n.alive ? H_GREY : H_GREY2);
+    s_hud.drawString(lb, x, y + 7);
+    if (n.vbat) {
+        snprintf(lb, sizeof(lb), "%.1fV", n.vbat / 1000.0f);
+        s_hud.setTextColor(n.vbat < 3400 ? H_RED : H_GREY2);
+        s_hud.drawString(lb, x, y + 15);
+    }
+}
+
+static void hudNodes(const Hud& h, uint32_t t) {
     s_hud.setFont(&fonts::Font0);
     s_hud.setTextDatum(textdatum_t::top_center);
     for (int i = 0; i < h.nn; i++) {
         const HudNode& n = h.n[i];
         int x = hx(n.x), y = hy(n.y);
-        bool sel = s_hp == HP_MOVE && i == s_hpSel;
-        if (n.alive) {
-            int pr = 5 + (int)((t + i * 377) % 1200) / 200;  // breathing ring
-            s_hud.setColor(n.kind == 1 ? H_DORANGE : H_GREY2);
-            s_hud.drawCircle(x, y, pr);
-        }
-        if (n.kind == 1) { s_hud.setColor(H_AMBER); s_hud.fillRect(x - 4, y - 4, 9, 9); }
-        else if (n.kind == 2) { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillTriangle(x, y - 5, x - 5, y + 4, x + 5, y + 4); }
-        else if (n.kind == 3) { s_hud.setColor(H_GREY2); s_hud.drawCircle(x, y, 4); }
-        else { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillCircle(x, y, 3); }
-        if (sel || (s_hp == HP_PICK && (t / 300) & 1)) { s_hud.setColor(H_AMBER); s_hud.drawRect(x - 7, y - 7, 15, 15); }
-        if (n.lost && ((t / 250) & 1)) {  // NODE LOST: blinking red X, never drawn as a quiet node
-            s_hud.setColor(H_RED);
-            s_hud.drawLine(x - 6, y - 6, x + 6, y + 6);
-            s_hud.drawLine(x - 6, y + 6, x + 6, y - 6);
-        }
-        char lb[12];
-        if (n.label) snprintf(lb, sizeof(lb), "%s", n.label);
-        else if (n.kind == 3) snprintf(lb, sizeof(lb), "--");
-        else {
-            int mi = s_pm.findNode(n.id);
-            uint8_t nn = (mi >= 0) ? s_pm.nodes[mi].nodeNum : 0;
-            if (nn) snprintf(lb, sizeof(lb), "%u/%02X", nn, n.id & 0xff);
-            else snprintf(lb, sizeof(lb), "%02X", n.id & 0xff);
-        }
-        s_hud.setTextColor(n.alive ? H_GREY : H_GREY2);
-        s_hud.drawString(lb, x, y + 7);
-        if (n.vbat) {
-            snprintf(lb, sizeof(lb), "%.1fV", n.vbat / 1000.0f);
-            s_hud.setTextColor(n.vbat < 3400 ? H_RED : H_GREY2);
-            s_hud.drawString(lb, x, y + 15);
-        }
+        hudNodeGlyph(n, i, x, y, t);
+        hudNodeLabel(n, x, y);
     }
-    // contact: lock-on reticle (brackets close in over 0.6 s), then a pulsing locked target + ping
+}
+
+// contact: lock-on reticle (brackets close in over 0.6 s), then a pulsing locked target + ping
+static void hudContact(const Hud& h, uint32_t t) {
     static bool was = false;
     if (h.contact && !was) s_lockMs = t;
     was = h.contact;
-    if (h.contact) {
-        int x = hx(h.cx), y = hy(h.cy);
-        uint32_t age = t - s_lockMs;
-        bool locked = age >= 600;
-        int b, c = 5;
-        if (!locked) {
-            b = 10 + (int)(34 * (1.0f - age / 600.0f));
-            s_hud.setColor(H_ORANGE);
-            s_hud.drawFastHLine(x - b - 6, y, b - 4); s_hud.drawFastHLine(x + 10, y, b - 4);
-            s_hud.drawFastVLine(x, y - b - 6, b - 4); s_hud.drawFastVLine(x, y + 10, b - 4);
-            c = 8;
-        } else {
-            int r = (t % 1000) / 25;
-            s_hud.setColor(r < 20 ? H_MRED : H_RGLOW);
-            s_hud.drawCircle(x, y, 6 + r);
-            b = 10 + (int)(3 * sinf(t / 120.0f));
-        }
-        s_hud.setColor(!locked || ((t / 250) & 1) ? H_RED : H_MRED);
-        s_hud.drawFastHLine(x - b, y - b, c); s_hud.drawFastVLine(x - b, y - b, c);
-        s_hud.drawFastHLine(x + b - c + 1, y - b, c); s_hud.drawFastVLine(x + b, y - b, c);
-        s_hud.drawFastHLine(x - b, y + b, c); s_hud.drawFastVLine(x - b, y + b - c + 1, c);
-        s_hud.drawFastHLine(x + b - c + 1, y + b, c); s_hud.drawFastVLine(x + b, y + b - c + 1, c);
-        s_hud.fillCircle(x, y, 2);
-        s_hud.setTextColor(H_RED);
-        s_hud.setTextDatum(textdatum_t::bottom_center);
-        if (!locked) s_hud.drawString("ACQUIRING", x, y - b - 3);
-        else if ((t / 300) & 1) s_hud.drawString("LOCK  est.", x, y - b - 3);
+    if (!h.contact) return;
+    int x = hx(h.cx), y = hy(h.cy);
+    uint32_t age = t - s_lockMs;
+    bool locked = age >= 600;
+    int b, c = 5;
+    if (!locked) {
+        b = 10 + (int)(34 * (1.0f - age / 600.0f));
+        s_hud.setColor(H_ORANGE);
+        s_hud.drawFastHLine(x - b - 6, y, b - 4); s_hud.drawFastHLine(x + 10, y, b - 4);
+        s_hud.drawFastVLine(x, y - b - 6, b - 4); s_hud.drawFastVLine(x, y + 10, b - 4);
+        c = 8;
+    } else {
+        int r = (t % 1000) / 25;
+        s_hud.setColor(r < 20 ? H_MRED : H_RGLOW);
+        s_hud.drawCircle(x, y, 6 + r);
+        b = 10 + (int)(3 * sinf(t / 120.0f));
     }
+    s_hud.setColor(!locked || ((t / 250) & 1) ? H_RED : H_MRED);
+    s_hud.drawFastHLine(x - b, y - b, c); s_hud.drawFastVLine(x - b, y - b, c);
+    s_hud.drawFastHLine(x + b - c + 1, y - b, c); s_hud.drawFastVLine(x + b, y - b, c);
+    s_hud.drawFastHLine(x - b, y + b, c); s_hud.drawFastVLine(x - b, y + b - c + 1, c);
+    s_hud.drawFastHLine(x + b - c + 1, y + b, c); s_hud.drawFastVLine(x + b, y + b - c + 1, c);
+    s_hud.fillCircle(x, y, 2);
+    s_hud.setTextColor(H_RED);
+    s_hud.setTextDatum(textdatum_t::bottom_center);
+    if (!locked) s_hud.drawString("ACQUIRING", x, y - b - 3);
+    else if ((t / 300) & 1) s_hud.drawString("LOCK  est.", x, y - b - 3);
+}
+
+static void drawHudMap() {
+    const Hud& h = s_h;
+    uint32_t t = millis();
+    hudBackdrop();
+    hudGridCells(h, t);
+    hudBasePulse(h, t);
+    hudLinks(h, t);
+    hudTrail(h);
+    hudNodes(h, t);
+    hudContact(h, t);
     s_hud.pushSprite(kHudX, kHudY);
 }
 
@@ -1238,6 +1275,173 @@ void begin() {
     nodeUiBegin();
 }
 
+// ---- ui::loop helpers ----
+
+// a new touch (pen down edge) on the colour UI: tabs, then the open screen
+static void loopTouch(int tx, int ty, const app::Snapshot& s) {
+    if (ty < kTabH) {
+        int t = tx / (320 / SCR_COUNT);
+        if (t >= 0 && t < SCR_COUNT && t != s_scr) { s_scr = (Screen)t; s_zu = ZU_IDLE; s_scanOpen = false; s_slotsOpen = false; s_hp = HP_IDLE; }
+        s_full = true;
+    } else if (s_scr == SCR_WAVE) {
+        s_wfLink = (s_wfLink + 1) % kNumLinks;
+        s_wfSeq = 0;
+        s_full = true;
+    } else if (s_scr == SCR_HUD) touchHud(tx, ty);
+    else if (s_scr == SCR_ZONES) touchZones(tx, ty, s);
+    else if (s_scr == SCR_FIELD) { if (fieldUiTouch(tx, ty)) s_full = true; }
+    else if (s_scr == SCR_SETUP) touchSetup(tx, ty);
+}
+
+// retro (1-bit) HUD: 100 x 90 map area inside the 160 x 120 frame
+static inline int retroX(float u) { return 4 + (int)(u * 100 / perim::kMapSize); }
+static inline int retroY(float u) { return 22 + (int)(u * 90 / perim::kMapSize); }
+
+// title + shape / perimeter line (or "waiting")
+static void retroHudHeader(csi::bitbit::BitFb& f) {
+    using namespace csi::bitbit;
+    retroClear();
+    fbFrame(f, 0, 0, 160, 120);
+    fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
+    if (s_pm.waiting()) {
+        char wt[24];
+        snprintf(wt, sizeof(wt), "waiting %d live", s_pm.liveCount());
+        fbText(f, 2, 12, wt, 1, true);
+        return;
+    }
+    char wt[28];
+    const char* sh = s_pm.shape == perim::SHAPE_AUTO ? "auto" : perim::shapeName(s_pm.shape);
+    if (s_pm.metricReady)
+        snprintf(wt, sizeof(wt), "%s P%.1f%s", sh, perim::toDispLen(s_pm.perimM, s_pm.units), perim::unitLenSuffix(s_pm.units));
+    else
+        snprintf(wt, sizeof(wt), "%s uncal. est.", sh);
+    fbText(f, 2, 12, wt, 1, true);
+}
+
+static void retroGridSquare(csi::bitbit::BitFb& f, uint32_t blink) {
+    using namespace csi::bitbit;
+    const perim::GridCfg& g = s_pm.grid;
+    for (int i = 0; i < s_pm.nCells; i++) {
+        const perim::GridCell& c = s_pm.cells[i];
+        bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
+        if (!lit && c.state != perim::CELL_IDLE) continue;
+        if (g.kind != perim::GRID_SQUARE) continue;  // pie filled below
+        int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
+        float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
+        if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
+        if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
+        float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
+        int rx = retroX(x0 + c.a * cw), ry = retroY(y0 + c.b * ch);
+        int rw = retroX(x0 + (c.a + 1) * cw) - rx, rh = retroY(y0 + (c.b + 1) * ch) - ry;
+        if (rw < 2) rw = 2;
+        if (rh < 2) rh = 2;
+        if (c.state == perim::CELL_IDLE) fbFrame(f, rx, ry, rw, rh);
+        else if (lit) fbFill(f, rx, ry, rw, rh, true);
+    }
+}
+
+static void retroGridPie(csi::bitbit::BitFb& f, uint32_t blink) {
+    using namespace csi::bitbit;
+    const perim::GridCfg& g = s_pm.grid;
+    if (g.kind != perim::GRID_PIE) return;
+    for (int i = 0; i < s_pm.nCells; i++) {
+        const perim::GridCell& c = s_pm.cells[i];
+        bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
+        int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
+        int R = g.nRing < 1 ? 1 : (int)g.nRing;
+        float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
+                            fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
+        if (maxR < 1) maxR = 1;
+        float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
+        float a0 = (c.a / (float)W) * 2 * 3.14159265f;
+        float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
+        int ox = retroX(g.cx + r1 * cosf((a0 + a1) * 0.5f));
+        int oy = retroY(g.cy + r1 * sinf((a0 + a1) * 0.5f));
+        int ix = retroX(g.cx + r0 * cosf((a0 + a1) * 0.5f));
+        int iy = retroY(g.cy + r0 * sinf((a0 + a1) * 0.5f));
+        if (c.state == perim::CELL_IDLE) fbSet(f, ox, oy);
+        else if (lit) fbLine(f, ix, iy, ox, oy, true);
+    }
+}
+
+static void retroLinksNodes(csi::bitbit::BitFb& f) {
+    using namespace csi::bitbit;
+    for (int i = 0; i < s_h.nl && s_pm.view != perim::VIEW_GRID; i++) {
+        int x0 = retroX(s_h.n[s_h.l[i].a].x), y0 = retroY(s_h.n[s_h.l[i].a].y);
+        int x1 = retroX(s_h.n[s_h.l[i].b].x), y1 = retroY(s_h.n[s_h.l[i].b].y);
+        fbLine(f, x0, y0, x1, y1, true);
+    }
+    for (int i = 0; i < s_h.nn; i++) {
+        int x = retroX(s_h.n[i].x), y = retroY(s_h.n[i].y);
+        if (s_h.n[i].kind == 1) fbFill(f, x - 2, y - 2, 5, 5, true);
+        else if (s_h.n[i].kind == 3) fbFrame(f, x - 2, y - 2, 5, 5);
+        else fbFill(f, x - 1, y - 1, 3, 3, true);
+    }
+}
+
+// calm retro map frame: header, grid, links, nodes, mascot
+static void retroHudMap(csi::bitbit::BitFb& f, bool lost) {
+    using namespace csi::bitbit;
+    retroHudHeader(f);
+    if (s_pm.view != perim::VIEW_LINKS) {
+        uint32_t blink = (millis() / 220) & 1;
+        retroGridSquare(f, blink);
+        retroGridPie(f, blink);
+    }
+    retroLinksNodes(f);
+    retroMascot(f, 4 + (int)((millis() / 40) % 140), 112, millis());
+    if (lost) retroPresent(BT_CRT);
+    retroBlit();
+}
+
+// PERIMETER retro theme on the HUD tab: colour HUD underneath (same touch targets), then
+// the 1-bit overlay: alert sequence on a real alarm / walk-test trip, else the calm map
+static void drawRetroHud(const app::Snapshot& s) {
+    drawHud(s);  // keep PLACE/AUTO hit targets in the same coordinates (color underlay)
+    // 1-bit overlay of the same map, phosphor + scanlines, still animated
+    using namespace csi::bitbit;
+    BitFb& f = retroFb();
+    static bool wasContact = false;
+    static uint32_t contactSince = 0;
+    static uint32_t critterSeed = 0;
+    app::FieldView fv;
+    app::fieldView(fv);
+    // The full stick-figure / critter alert only plays for a real alarm (ARMED) or a
+    // walk-test trip; DISARMED / QUIET keep the calm retro map.
+    bool contact = s_h.contact && (fv.alarm || (fv.walk && fv.lastTripAgeMs < 4000));
+    if (contact && !wasContact) critterSeed = esp_random() | 1;
+    if (contact && !wasContact) contactSince = millis();
+    bool lost = !contact && wasContact;
+    if (lost) retroCapture();
+    wasContact = contact;
+
+    if (contact) {
+        // Same stick-figure / alert-word sequence as a follower CYD node.
+        retroTripSeqMix(millis() - contactSince, critterSeed);
+        fbFill(f, 0, 0, 160, 12, false);
+        fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
+        fbHLine(f, 0, 160, 11);
+        retroBlit();
+    } else if (retroBusy() && !lost) {
+        retroBlit();
+    } else {
+        retroHudMap(f, lost);
+    }
+}
+
+static void drawScreen(const app::Snapshot& s) {
+    switch (s_scr) {
+        case SCR_HUD: drawHud(s); break;
+        case SCR_WAVE: drawWave(s); break;
+        case SCR_MOTION: drawMotion(s); break;
+        case SCR_ZONES: drawZones(s); break;
+        case SCR_FIELD: fieldUiDraw(s_full); break;
+        case SCR_SETUP: drawSetup(s); break;
+        default: break;
+    }
+    if (retroBusy()) retroBlit();
+}
+
 void loop() {
     static uint32_t lastDraw = 0;
     static bool wasDown = false;
@@ -1260,142 +1464,15 @@ void loop() {
         if (!fieldUiFullscreen()) s_full = true;
         else return;
     }
-    if (down && !wasDown) {
-        if (ty < kTabH) {
-            int t = tx / (320 / SCR_COUNT);
-            if (t >= 0 && t < SCR_COUNT && t != s_scr) { s_scr = (Screen)t; s_zu = ZU_IDLE; s_scanOpen = false; s_slotsOpen = false; s_hp = HP_IDLE; }
-            s_full = true;
-        } else if (s_scr == SCR_WAVE) {
-            s_wfLink = (s_wfLink + 1) % kNumLinks;
-            s_wfSeq = 0;
-            s_full = true;
-        } else if (s_scr == SCR_HUD) touchHud(tx, ty);
-        else if (s_scr == SCR_ZONES) touchZones(tx, ty, s);
-        else if (s_scr == SCR_FIELD) { if (fieldUiTouch(tx, ty)) s_full = true; }
-        else if (s_scr == SCR_SETUP) touchSetup(tx, ty);
-    }
+    if (down && !wasDown) loopTouch(tx, ty, s);
     wasDown = down;
 
     if (millis() - lastDraw < (uint32_t)kFrameMs && !s_full) return;
     lastDraw = millis();
     if (s_full) { spritesFor(s_scr); tft.fillScreen(BG); tabs(); }
     statusLine(s);
-    if (s.mode == MODE_PERIMETER && app::perimTheme() == app::THEME_RETRO && s_scr == SCR_HUD) {
-        drawHud(s);  // keep PLACE/AUTO hit targets in the same coordinates (color underlay)
-        // 1-bit overlay of the same map, phosphor + scanlines, still animated
-        using namespace csi::bitbit;
-        BitFb& f = retroFb();
-        static bool wasContact = false;
-        static uint32_t contactSince = 0;
-        static uint32_t critterSeed = 0;
-        app::FieldView fv;
-        app::fieldView(fv);
-        // The full stick-figure / critter alert only plays for a real alarm (ARMED) or a
-        // walk-test trip; DISARMED / QUIET keep the calm retro map.
-        bool contact = s_h.contact && (fv.alarm || (fv.walk && fv.lastTripAgeMs < 4000));
-        if (contact && !wasContact) critterSeed = esp_random() | 1;
-        if (contact && !wasContact) contactSince = millis();
-        bool lost = !contact && wasContact;
-        if (lost) retroCapture();
-        wasContact = contact;
-
-        if (contact) {
-            // Same stick-figure / alert-word sequence as a follower CYD node.
-            retroTripSeqMix(millis() - contactSince, critterSeed);
-            fbFill(f, 0, 0, 160, 12, false);
-            fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
-            fbHLine(f, 0, 160, 11);
-            retroBlit();
-        } else if (retroBusy() && !lost) {
-            retroBlit();
-        } else {
-            retroClear();
-            fbFrame(f, 0, 0, 160, 120);
-            fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
-            if (s_pm.waiting()) {
-                char wt[24];
-                snprintf(wt, sizeof(wt), "waiting %d live", s_pm.liveCount());
-                fbText(f, 2, 12, wt, 1, true);
-            } else {
-                char wt[28];
-                const char* sh = s_pm.shape == perim::SHAPE_AUTO ? "auto" : perim::shapeName(s_pm.shape);
-                if (s_pm.metricReady)
-                    snprintf(wt, sizeof(wt), "%s P%.1f%s", sh,
-                             perim::toDispLen(s_pm.perimM, s_pm.units), perim::unitLenSuffix(s_pm.units));
-                else
-                    snprintf(wt, sizeof(wt), "%s uncal. est.", sh);
-                fbText(f, 2, 12, wt, 1, true);
-            }
-            auto X = [&](float u) { return 4 + (int)(u * 100 / perim::kMapSize); };
-            auto Y = [&](float u) { return 22 + (int)(u * 90 / perim::kMapSize); };
-            if (s_pm.view != perim::VIEW_LINKS) {
-                uint32_t blink = (millis() / 220) & 1;
-                const perim::GridCfg& g = s_pm.grid;
-                for (int i = 0; i < s_pm.nCells; i++) {
-                    const perim::GridCell& c = s_pm.cells[i];
-                    bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
-                    if (!lit && c.state != perim::CELL_IDLE) continue;
-                    if (g.kind != perim::GRID_SQUARE) continue;  // pie filled below
-                    int d = g.nDiv < 1 ? 1 : (int)g.nDiv;
-                    float x0 = g.minX, y0 = g.minY, x1 = g.maxX, y1 = g.maxY;
-                    if (x1 <= x0) { x0 = 0; x1 = perim::kMapSize; }
-                    if (y1 <= y0) { y0 = 0; y1 = perim::kMapSize; }
-                    float cw = (x1 - x0) / d, ch = (y1 - y0) / d;
-                    int rx = X(x0 + c.a * cw), ry = Y(y0 + c.b * ch);
-                    int rw = X(x0 + (c.a + 1) * cw) - rx, rh = Y(y0 + (c.b + 1) * ch) - ry;
-                    if (rw < 2) rw = 2;
-                    if (rh < 2) rh = 2;
-                    if (c.state == perim::CELL_IDLE) fbFrame(f, rx, ry, rw, rh);
-                    else if (lit) fbFill(f, rx, ry, rw, rh, true);
-                }
-                if (g.kind == perim::GRID_PIE) {
-                    for (int i = 0; i < s_pm.nCells; i++) {
-                        const perim::GridCell& c = s_pm.cells[i];
-                        bool lit = c.state == perim::CELL_OCCUPIED || (c.state == perim::CELL_MOVE && blink);
-                        int W = g.nWedge < 1 ? 1 : (int)g.nWedge;
-                        int R = g.nRing < 1 ? 1 : (int)g.nRing;
-                        float maxR = hypotf(fmaxf(fabsf(g.minX - g.cx), fabsf(g.maxX - g.cx)),
-                                            fmaxf(fabsf(g.minY - g.cy), fabsf(g.maxY - g.cy)));
-                        if (maxR < 1) maxR = 1;
-                        float r0 = (c.b / (float)R) * maxR, r1 = ((c.b + 1) / (float)R) * maxR;
-                        float a0 = (c.a / (float)W) * 2 * 3.14159265f;
-                        float a1 = ((c.a + 1) / (float)W) * 2 * 3.14159265f;
-                        int ox = X(g.cx + r1 * cosf((a0 + a1) * 0.5f));
-                        int oy = Y(g.cy + r1 * sinf((a0 + a1) * 0.5f));
-                        int ix = X(g.cx + r0 * cosf((a0 + a1) * 0.5f));
-                        int iy = Y(g.cy + r0 * sinf((a0 + a1) * 0.5f));
-                        if (c.state == perim::CELL_IDLE) fbSet(f, ox, oy);
-                        else if (lit) fbLine(f, ix, iy, ox, oy, true);
-                    }
-                }
-            }
-            for (int i = 0; i < s_h.nl && s_pm.view != perim::VIEW_GRID; i++) {
-                int x0 = X(s_h.n[s_h.l[i].a].x), y0 = Y(s_h.n[s_h.l[i].a].y);
-                int x1 = X(s_h.n[s_h.l[i].b].x), y1 = Y(s_h.n[s_h.l[i].b].y);
-                fbLine(f, x0, y0, x1, y1, true);
-            }
-            for (int i = 0; i < s_h.nn; i++) {
-                int x = X(s_h.n[i].x), y = Y(s_h.n[i].y);
-                if (s_h.n[i].kind == 1) fbFill(f, x - 2, y - 2, 5, 5, true);
-                else if (s_h.n[i].kind == 3) fbFrame(f, x - 2, y - 2, 5, 5);
-                else fbFill(f, x - 1, y - 1, 3, 3, true);
-            }
-            retroMascot(f, 4 + (int)((millis() / 40) % 140), 112, millis());
-            if (lost) retroPresent(BT_CRT);
-            retroBlit();
-        }
-    } else {
-        switch (s_scr) {
-            case SCR_HUD: drawHud(s); break;
-            case SCR_WAVE: drawWave(s); break;
-            case SCR_MOTION: drawMotion(s); break;
-            case SCR_ZONES: drawZones(s); break;
-            case SCR_FIELD: fieldUiDraw(s_full); break;
-            case SCR_SETUP: drawSetup(s); break;
-            default: break;
-        }
-        if (retroBusy()) retroBlit();
-    }
+    if (s.mode == MODE_PERIMETER && app::perimTheme() == app::THEME_RETRO && s_scr == SCR_HUD) drawRetroHud(s);
+    else drawScreen(s);
     s_full = false;
 }
 

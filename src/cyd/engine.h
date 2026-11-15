@@ -6,8 +6,8 @@
 #pragma once
 #include <stdint.h>
 
-#include "csi_radio.h"
 #include "proto.h"
+#include "radio_types.h"  // ApSeen only; keeps Arduino / ESP-NOW / esp_wifi out of UI and web
 #include "sensing.h"
 #include "settings.h"
 

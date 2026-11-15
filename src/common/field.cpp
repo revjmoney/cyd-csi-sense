@@ -363,13 +363,5 @@ bool calFit(const CalSample* s, int n, float nDefault, float* rssi0, float* path
     return true;
 }
 
-float learnThreshold(float quietPeak, float sens, float margin) {
-    if (sens <= 0) sens = 1;
-    float t = quietPeak * sens * margin;
-    if (t < 1.0f) t = 1.0f;
-    if (t > 12.0f) t = 12.0f;
-    return t;
-}
-
 }  // namespace field
 }  // namespace csi

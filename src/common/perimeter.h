@@ -315,13 +315,9 @@ struct MapNode {
     uint32_t lastMs = 0;
     uint16_t vbat = 0;
     uint8_t hops = 0xff, flags = 0;
-    int16_t x = 0, y = 0;    // logical map units 0..kMapSize
+    int16_t x = 0, y = 0;    // logical map units 0..kMapSize (the glide on screen is map_morph.h)
     float xm = 0, ym = 0;    // metres, origin at node 1 (layout, not sensing)
     bool hasMetric = false;
-    int16_t dx = 0, dy = 0;  // display (lerps toward x,y when the shape morphs)
-    int16_t mx0 = 0, my0 = 0;
-    uint32_t morphMs = 0;
-    bool hadPos = false;
     bool placed = false;     // manual freeform x,y (overrides slot)
     int8_t slot = -1;      // shape slot, -1 none yet
     bool slotLocked = false;  // manual slot assignment; overrides auto-arrange
@@ -340,7 +336,9 @@ constexpr uint32_t kLostMs = 12000;  // silent this long after being heard = NOD
 
 // Per-link tuning (saved by the app). Effective score = raw * sens / thr; tripped while > 1,
 // held for clearMs after it last exceeded 1 (time-to-clear).
-constexpr int kMaxTunes = 48;
+// One tune per link the map can hold (kMaxLinks). Pairs outlive recycled links, so the table
+// can still fill; setTune then returns false and counts it in PerimMap::tunesDropped.
+constexpr int kMaxTunes = kMaxLinks;
 struct TuneRec {
     uint16_t a = 0, b = 0;     // a < b
     uint8_t sens20 = 20;       // sensitivity x20 (1.0 = 20), 0.25..4
@@ -373,6 +371,12 @@ struct ContactEst {
     uint16_t linkA = 0, linkB = 0;  // strongest link
 };
 
+class PerimMap;
+// Optional observer of logical node moves. The on-screen glide (map_morph.h) lives outside
+// the map and follows these. snap = manual place() (jump); otherwise a layout move (glide).
+// Called just before the node's x/y change, so m.nodes[idx] still holds the old position.
+using MoveFn = void (*)(void* ctx, const PerimMap& m, int idx, int16_t x, int16_t y, bool snap);
+
 class PerimMap {
 public:
     void reset(uint16_t baseId);
@@ -383,7 +387,7 @@ public:
     void clearSlots();                       // drop manual slots + freeform; auto-arrange
     void setShape(LayoutShape s, int circleN = 0);
     void layout();                 // shape slots; Auto follows live count; unlocked nodes auto-arranged (approx.)
-    void update(uint32_t nowMs);   // contact, morph, grid, call at ~2 Hz
+    void update(uint32_t nowMs);   // contact, grid, call at ~2 Hz (then tick MapMorph)
     int findNode(uint16_t id) const;
     int nodeCount() const;
     int linkCount() const;
@@ -447,6 +451,7 @@ public:
 
     TuneRec tunes[kMaxTunes];
     int nTunes = 0;
+    uint16_t tunesDropped = 0;  // setTune calls refused because the table was full (shown + logged)
     uint32_t learnUntilMs = 0, learnStartMs = 0;
     bool learnDone = false;   // set by update() when a window ends; the app clears it after saving
     int learnedLinks = 0;
@@ -456,11 +461,14 @@ public:
     GridCell cells[kMaxGridCells];
     int nCells = 0;
 
+    // move observer (kept across reset(); a copy for the UI / web should clear it)
+    MoveFn moveFn = nullptr;
+    void* moveCtx = nullptr;
+
 private:
     int ensureNode(uint16_t id, uint32_t nowMs);
     int ensureLink(uint16_t a, uint16_t b);
     void applyMetricLayout();
-    void tickMorph(uint32_t nowMs);
     void tickGrid(uint32_t nowMs);
     uint32_t lastActiveMs_ = 0;
     uint32_t lastGridMs_ = 0;

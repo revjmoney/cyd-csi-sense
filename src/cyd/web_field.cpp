@@ -11,6 +11,7 @@
 #include <math.h>
 
 #include "field_base.h"
+#include "json_esc.h"
 #include "out_gpio.h"
 #include "perim_base.h"
 #include "perim_geom.h"
@@ -69,10 +70,12 @@ static void sendField() {
     for (int i = 0; i < kMaxWindows; i++)
         jf(o, "%s{\"used\":%d,\"days\":%u,\"start\":%u,\"end\":%u,\"mode\":\"%s\"}", i ? "," : "", w[i].used, w[i].days,
            w[i].startMin, w[i].endMin, armName(w[i].mode));
+    char wizMsg[jsonEscCap(sizeof(v.wizMsg))];
+    jsonEscape(wizMsg, sizeof(wizMsg), v.wizMsg);
     jf(o, "],\"wiz\":{\"step\":\"%s\",\"i\":%d,\"n\":%d,\"a\":%u,\"b\":%u,\"na\":%u,\"nb\":%u,\"peak\":%.2f,"
-          "\"tripped\":%d,\"samples\":%d,\"rssi\":%.1f,\"suggest\":%.2f,\"tape\":%d,\"msg\":\"%s\"},",
+          "\"tripped\":%d,\"samples\":%d,\"rssi\":%.1f,\"suggest\":%.2f,\"tape\":%d,\"msg\":\"%s\",\"dropped\":%d},",
        app::wizStepName(v.wiz), v.wizIdx, v.wizN, v.wizA, v.wizB, v.wizNumA, v.wizNumB, v.wizPeak, v.wizTripped,
-       v.wizSamples, v.wizRssi, v.wizSuggestM, v.wizSuggestTape, v.wizMsg);
+       v.wizSamples, v.wizRssi, v.wizSuggestM, v.wizSuggestTape, wizMsg, v.wizDropped);
     jf(o, "\"fit\":{\"valid\":%d,\"samples\":%d,\"rssi0\":%.1f,\"n\":%.2f,\"rms\":%.1f},\"master\":%d}", v.fitValid,
        v.calSamples, v.fitRssi0, v.fitN, v.fitRms, app::perimIsMaster());
     S->send(200, "application/json", o);
@@ -84,8 +87,9 @@ static void tuneJson(perim::PerimMap& m, void* p) {
     Ctx& c = *(Ctx*)p;
     String& o = *c.o;
     auto num = [&](uint16_t id) { int i = m.findNode(id); return i < 0 ? 0 : m.nodes[i].nodeNum; };
-    jf(o, "{\"learning\":%d,\"learnLeft\":%u,\"links\":[", m.learning(c.now),
-       (unsigned)(m.learning(c.now) ? (m.learnUntilMs - c.now) / 1000 : 0));
+    jf(o, "{\"learning\":%d,\"learnLeft\":%u,\"tunes\":%d,\"tunesMax\":%d,\"tunesDropped\":%u,\"links\":[",
+       m.learning(c.now), (unsigned)(m.learning(c.now) ? (m.learnUntilMs - c.now) / 1000 : 0), m.nTunes, perim::kMaxTunes,
+       (unsigned)m.tunesDropped);
     bool first = true;
     for (auto& l : m.links) {
         if (!l.used) continue;

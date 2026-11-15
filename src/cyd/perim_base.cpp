@@ -10,7 +10,6 @@
 
 #include "app_config.h"
 #include "perim_node.h"
-#include "field_base.h"
 #include "out_gpio.h"
 
 using namespace csi;
@@ -18,7 +17,8 @@ using namespace csi::perim;
 
 namespace app {
 
-static PerimMap* s_map;  // heap (~3 KB)
+static PerimMap* s_map;  // heap (~12 KB)
+static MapMorph* s_disp;  // heap: on-screen node glide (display state, kept beside the map)
 static SemaphoreHandle_t s_mux;
 static bool s_active = false;
 static bool s_master = false;
@@ -81,12 +81,17 @@ static void saveTunes() {
 static void loadTunes() {
     Preferences pr;
     if (!pr.begin("perimtune", true)) return;
-    TuneRec t[kMaxTunes];
-    size_t len = pr.getBytes("t", t, sizeof(t));
+    // heap scratch: kMaxTunes x 8 B = 1 KB is too much for the callers' stacks. Older blobs
+    // (48 records) are smaller than the buffer and load unchanged.
+    TuneRec* t = (TuneRec*)malloc(sizeof(TuneRec) * kMaxTunes);
+    if (!t) { pr.end(); Serial.println("[cyd] tunes: no RAM to load"); return; }
+    size_t len = pr.getBytes("t", t, sizeof(TuneRec) * kMaxTunes);
     pr.end();
-    if (!s_map) return;
-    int n = (int)(len / sizeof(TuneRec));
-    for (int i = 0; i < n; i++) s_map->setTune(t[i].a, t[i].b, t[i].sens20 / 20.f, t[i].thr20 / 20.f, t[i].clearMs);
+    if (s_map) {
+        int n = (int)(len / sizeof(TuneRec));
+        for (int i = 0; i < n; i++) s_map->setTune(t[i].a, t[i].b, t[i].sens20 / 20.f, t[i].thr20 / 20.f, t[i].clearMs);
+    }
+    free(t);
 }
 
 static void saveUi() {
@@ -207,7 +212,7 @@ static void onRole(bool master, uint8_t nodeNum, uint32_t joinSeq) {
     s_master = master;
     if (s_mux && s_map) {
         xSemaphoreTake(s_mux, portMAX_DELAY);
-        if (master) s_map->reset(s_self);  // we are the map sink now
+        if (master) { s_map->reset(s_self); s_disp->clear(); }  // we are the map sink now
         // re-apply saved layout on the fresh map
         xSemaphoreGive(s_mux);
         if (master) {
@@ -242,7 +247,13 @@ static void onAlert(uint8_t kind, const PState& st) {
     csi::field::outFire((csi::field::AlertKind)kind);
 }
 
-static void onOut(int pin, uint8_t kind, bool low, uint16_t mask) { fieldQueueOut(pin, kind, low, mask); }
+static PerimFieldHooks s_fieldHooks = {};
+
+void perimSetFieldHooks(const PerimFieldHooks& h) { s_fieldHooks = h; }
+
+static void onOut(int pin, uint8_t kind, bool low, uint16_t mask) {
+    if (s_fieldHooks.queueOut) s_fieldHooks.queueOut(pin, kind, low, mask);
+}
 
 static void onDisp(bool on) {
     // only used if this CYD is a follower node; the UI reads nodeDisplayOn()
@@ -259,14 +270,15 @@ static void mapTask(void*) {
         s_map->touchNode(s_self, 0, 0, PF_BASE | PF_HAS_DISPLAY | (s_dispAll ? PF_DISP_ON : 0), now,
                          nodeNumber(), nodeJoinSeq());
         s_map->update(now);
+        s_disp->tick(*s_map, now);  // same clock and place as the old in-map tickMorph
         if (s_map->learnDone) {
             int n = s_map->learnedLinks;
             s_map->learnDone = false;
             saveTunes();
-            fieldOnLearnDone(n);
+            if (s_fieldHooks.onLearnDone) s_fieldHooks.onLearnDone(n);
         }
         PState fst = {};
-        bool fsend = fieldOnMap(*s_map, now, fst);
+        bool fsend = s_fieldHooks.onMap ? s_fieldHooks.onMap(*s_map, *s_disp, now, fst) : false;
         // Flood a compact layout so followers can show estimated distance / bearing.
         static uint16_t s_laySeq = 0;
         static uint32_t s_lastLay = 0;
@@ -304,11 +316,14 @@ static void mapTask(void*) {
 
 void perimBegin() {
     s_map = new PerimMap;
+    s_disp = new MapMorph;
+    s_disp->attach(*s_map);  // the map reports logical moves; s_disp owns the on-screen glide
     s_mux = xSemaphoreCreateMutex();
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     s_self = nodeIdFromMac(mac);
     s_map->reset(s_self);
+    s_disp->clear();
     loadUi();
     loadLayout();
     loadTunes();
@@ -332,7 +347,7 @@ void perimBegin() {
         csi::field::OutCfg oc = csi::field::outConfig();
         nodeSetOutInfo(oc.pin, (uint8_t)oc.kind, oc.activeLow);
     }
-    fieldBegin();
+    if (s_fieldHooks.begin) s_fieldHooks.begin();
     nodeBegin(nc, onSummary, onBeacon, nullptr, onRole, onDisp, onIdent);
     s_group = nodeStats().group;
     xTaskCreatePinnedToCore(mapTask, "pmap", 4096, nullptr, 4, nullptr, 1);
@@ -342,10 +357,13 @@ void perimBegin() {
 bool perimActive() { return s_active; }
 bool perimIsMaster() { return s_master; }
 
-void perimCopy(PerimMap& out) {
+void perimCopy(PerimMap& out, MapMorph* disp) {
     if (!s_active) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     out = *s_map;
+    out.moveFn = nullptr;  // the copy must not drive s_disp from another task
+    out.moveCtx = nullptr;
+    if (disp) *disp = *s_disp;
     xSemaphoreGive(s_mux);
 }
 
@@ -501,7 +519,9 @@ GridKind perimGridKind() { return s_map ? s_map->grid.kind : GRID_SQUARE; }
 void perimSetTune(uint16_t a, uint16_t b, float sens, float thr, int clearMs) {
     if (!s_active || !s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
-    s_map->setTune(a, b, sens, thr, clearMs);
+    if (!s_map->setTune(a, b, sens, thr, clearMs) && a != b)
+        Serial.printf("[cyd] tune %04X-%04X dropped: table full (%d), %u refused\n", a, b, kMaxTunes,
+                      (unsigned)s_map->tunesDropped);
     saveTunes();
     xSemaphoreGive(s_mux);
 }

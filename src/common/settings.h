@@ -21,6 +21,13 @@ struct Settings {
     uint32_t cfgId;
 };
 
+// Accepted ranges for the helper's serial "tx" / "ping" commands. tx matches the clamp the
+// ESP-NOW sender applies; ping matches the range accepted from the CYD's CydCfg.
+constexpr int kTxHzMin = 10, kTxHzMax = 200;
+constexpr int kPingHzMin = 10, kPingHzMax = 100;
+constexpr bool txHzValid(int hz) { return hz >= kTxHzMin && hz <= kTxHzMax; }
+constexpr bool pingHzValid(int hz) { return hz >= kPingHzMin && hz <= kPingHzMax; }
+
 void settingsDefaults(Settings& s);
 void settingsLoad(Settings& s);
 void settingsSave(const Settings& s);

@@ -281,7 +281,8 @@ static void drawCal(const app::FieldView& v) {
     tft.drawString(b, 6, y);
     tft.setFont(&fonts::Font2);
     tft.setTextColor(GREY, BLK);
-    snprintf(b, sizeof(b), "pair %d/%d", v.wizIdx + 1, v.wizN);
+    if (v.wizDropped) snprintf(b, sizeof(b), "pair %d/%d +%d skipped", v.wizIdx + 1, v.wizN, v.wizDropped);
+    else snprintf(b, sizeof(b), "pair %d/%d", v.wizIdx + 1, v.wizN);
     tft.setTextDatum(textdatum_t::top_right);
     tft.drawString(b, 314, y + 4);
     tft.setTextDatum(textdatum_t::top_left);

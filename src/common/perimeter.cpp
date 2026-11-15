@@ -5,8 +5,6 @@
 // Jean-Philippe Aumasson and Daniel J. Bernstein (public domain / CC0 reference code).
 #include "perimeter.h"
 
-#include "field.h"
-
 #include <math.h>
 #include <string.h>
 
@@ -257,7 +255,11 @@ float MapLink::score(uint32_t nowMs) const {
 }
 
 void PerimMap::reset(uint16_t id) {
+    MoveFn fn = moveFn;
+    void* ctx = moveCtx;
     *this = PerimMap();
+    moveFn = fn;
+    moveCtx = ctx;
     baseId = id;
     int i = ensureNode(id, 0);
     if (i >= 0) { nodes[i].hops = 0; nodes[i].flags = PF_BASE; }
@@ -354,12 +356,9 @@ void PerimMap::place(uint16_t id, int x, int y) {
     if (i < 0) return;
     int16_t nx = (int16_t)(x < 0 ? 0 : x > kMapSize ? kMapSize : x);
     int16_t ny = (int16_t)(y < 0 ? 0 : y > kMapSize ? kMapSize : y);
+    if (moveFn) moveFn(moveCtx, *this, i, nx, ny, true);
     nodes[i].x = nx;
     nodes[i].y = ny;
-    nodes[i].dx = nx;
-    nodes[i].dy = ny;
-    nodes[i].hadPos = true;
-    nodes[i].morphMs = 0;
     nodes[i].placed = true;
 }
 
@@ -470,22 +469,12 @@ int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
     return o;
 }
 
-// Snap or start a 1 s morph toward a new logical map position. Manual freeform
-// (placed) and manual slot-locked nodes are left where they are by the caller.
-static void setLogical(MapNode& n, int16_t x, int16_t y) {
+// New logical map position. Manual freeform (placed) and manual slot-locked nodes are
+// left where they are by the caller. The 1 s on-screen glide is MapMorph (map_morph.h),
+// told about every move through the map's MoveFn.
+static void setLogical(PerimMap& pm, MapNode& n, int16_t x, int16_t y) {
     if (n.placed) return;
-    if (!n.hadPos) {
-        n.x = n.dx = x;
-        n.y = n.dy = y;
-        n.hadPos = true;
-        n.morphMs = 0;
-        return;
-    }
-    if (n.x != x || n.y != y) {
-        n.mx0 = n.dx;
-        n.my0 = n.dy;
-        n.morphMs = 1;  // pending; tickMorph stamps the clock
-    }
+    if (pm.moveFn) pm.moveFn(pm.moveCtx, pm, (int)(&n - pm.nodes), x, y, false);
     n.x = x;
     n.y = y;
 }
@@ -526,9 +515,9 @@ void PerimMap::layout() {
     int bi = findNode(baseId);
     if (!autoMode) {
         if (bi >= 0 && nodes[bi].slotLocked && nodes[bi].slot >= 0 && nodes[bi].slot < ns) {
-            if (!nodes[bi].placed) setLogical(nodes[bi], slotX[nodes[bi].slot], slotY[nodes[bi].slot]);
+            if (!nodes[bi].placed) setLogical(*this, nodes[bi], slotX[nodes[bi].slot], slotY[nodes[bi].slot]);
         } else if (bi >= 0 && !nodes[bi].placed) {
-            setLogical(nodes[bi], (int16_t)(kMapSize / 2), (int16_t)(kMapSize / 2));
+            setLogical(*this, nodes[bi], (int16_t)(kMapSize / 2), (int16_t)(kMapSize / 2));
             nodes[bi].slot = -1;
         }
     }
@@ -538,7 +527,7 @@ void PerimMap::layout() {
         if (!n.used) continue;
         if (n.slotLocked && n.slot >= 0 && n.slot < ns) {
             taken[n.slot] = true;
-            if (!n.placed) setLogical(n, slotX[n.slot], slotY[n.slot]);
+            if (!n.placed) setLogical(*this, n, slotX[n.slot], slotY[n.slot]);
         } else if (n.slotLocked) {
             n.slotLocked = false;
             n.slot = -1;
@@ -572,7 +561,7 @@ void PerimMap::layout() {
             if (idx < 0) continue;
             MapNode& m = nodes[idx];
             m.slot = (int8_t)nextSlot;
-            if (!m.placed) setLogical(m, slotX[nextSlot], slotY[nextSlot]);
+            if (!m.placed) setLogical(*this, m, slotX[nextSlot], slotY[nextSlot]);
             taken[nextSlot] = true;
             nextSlot++;
         }
@@ -627,7 +616,7 @@ void PerimMap::update(uint32_t nowMs) {
         learnedLinks = 0;
         for (auto& l : links) {
             if (!l.used || !l.learnSeen) continue;
-            float t = field::learnThreshold(l.learnPeak, l.sens);
+            float t = learnThreshold(l.learnPeak, l.sens);
             setTune(l.a, l.b, l.sens, t, -1);
             learnedLinks++;
         }
@@ -706,7 +695,6 @@ void PerimMap::update(uint32_t nowMs) {
         if (toward > 25) contact.trend = 1;
         else if (toward < -25) contact.trend = -1;
     }
-    tickMorph(nowMs);
     tickGrid(nowMs);
 }
 
@@ -748,7 +736,10 @@ bool PerimMap::setTune(uint16_t a, uint16_t b, float sens, float thr, int clearM
     int i = 0;
     for (; i < nTunes; i++) if (tunes[i].a == a && tunes[i].b == b) break;
     if (i == nTunes) {
-        if (nTunes >= kMaxTunes) return false;
+        if (nTunes >= kMaxTunes) {
+            if (tunesDropped < 0xffff) tunesDropped++;
+            return false;
+        }
         nTunes++;
         tunes[i] = TuneRec();
         tunes[i].a = a;
@@ -774,6 +765,7 @@ const TuneRec* PerimMap::findTune(uint16_t a, uint16_t b) const {
 
 void PerimMap::clearTunes() {
     nTunes = 0;
+    tunesDropped = 0;
     for (auto& l : links) { l.sens = 1.f; l.thr = 1.f; l.clearMs = 0; }
 }
 
@@ -819,36 +811,6 @@ int PerimMap::bestRssiOf(uint16_t id) const {
     return best;
 }
 
-void PerimMap::tickMorph(uint32_t nowMs) {
-    const uint32_t dur = 1000;
-    for (auto& n : nodes) {
-        if (!n.used) continue;
-        if (!n.hadPos) {
-            n.dx = n.x;
-            n.dy = n.y;
-            n.hadPos = true;
-            n.morphMs = 0;
-            continue;
-        }
-        if (n.morphMs == 1) n.morphMs = nowMs < 2 ? 2 : nowMs;
-        if (n.morphMs == 0) {
-            n.dx = n.x;
-            n.dy = n.y;
-            continue;
-        }
-        uint32_t dt = nowMs >= n.morphMs ? nowMs - n.morphMs : 0;
-        if (dt >= dur) {
-            n.dx = n.x;
-            n.dy = n.y;
-            n.morphMs = 0;
-        } else {
-            float u = dt / (float)dur;
-            n.dx = (int16_t)(n.mx0 + (n.x - n.mx0) * u + 0.5f);
-            n.dy = (int16_t)(n.my0 + (n.y - n.my0) * u + 0.5f);
-        }
-    }
-}
-
 static bool haveLinkOrTape(const PerimMap& m, uint16_t a, uint16_t b, int8_t* rssiOut) {
     if (findTape(m.tapes, m.nTapes, a, b) >= 0) {
         if (rssiOut) *rssiOut = -100;
@@ -865,240 +827,301 @@ static bool haveLinkOrTape(const PerimMap& m, uint16_t a, uint16_t b, int8_t* rs
     return false;
 }
 
-void PerimMap::applyMetricLayout() {
-    metricReady = false;
-    metricCalibrated = range.calibrated;
-    areaM2 = 0;
-    perimM = 0;
-    nSides = 0;
+// ---------------- metric layout (RSSI / tape distances -> metres, sides, area) ----------------
+// applyMetricLayout runs these steps in order. MetricFit carries the working state between
+// them; every step keeps the arithmetic (and its order) of the original single function.
+namespace {
+struct MetricFit {
+    int usedIdx[kMaxNodes];
+    int nUsed = 0;
+    float metX[kMaxNodes] = {}, metY[kMaxNodes] = {};  // MDS metres, by node index
+    bool hasMet[kMaxNodes] = {};
+    bool usedMds = false;
+    int ring[kMaxNodes];  // boundary ring (node indices) in slot order
+    int nr = 0;
+    float sumSide = 0;
+    int nSideGot = 0;
+};
+}  // namespace
+
+static void metricClear(PerimMap& m) {
+    m.metricReady = false;
+    m.metricCalibrated = m.range.calibrated;
+    m.areaM2 = 0;
+    m.perimM = 0;
+    m.nSides = 0;
     for (int i = 0; i < kMaxNodes; i++) {
-        sideM[i] = 0;
-        sideUnc[i] = 0;
-        sideTape[i] = false;
-        sideA[i] = 0;
-        sideB[i] = 0;
+        m.sideM[i] = 0;
+        m.sideUnc[i] = 0;
+        m.sideTape[i] = false;
+        m.sideA[i] = 0;
+        m.sideB[i] = 0;
     }
+}
 
-    int usedIdx[kMaxNodes], nUsed = 0;
-    for (int i = 0; i < kMaxNodes; i++)
-        if (nodes[i].used) usedIdx[nUsed++] = i;
-    if (nUsed < 2) return;
-
-    int mid[kMdsMax], nm = 0;
-    for (int k = 0; k < nUsed && nm < kMdsMax; k++) mid[nm++] = usedIdx[k];
-
-    float dist[kMdsMax * kMdsMax];
+// Pairwise distances (tape, else RSSI estimate) between the first kMdsMax used nodes.
+// Returns how many pairs have one; *anyTape if any came from a tape.
+static int metricDistances(const PerimMap& m, const int* mid, int nm, float* dist, bool* anyTape) {
     for (int i = 0; i < nm * nm; i++) dist[i] = 0;
     int nDist = 0;
-    bool anyTape = false;
+    *anyTape = false;
     for (int i = 0; i < nm; i++)
         for (int j = i + 1; j < nm; j++) {
             int8_t rssi = -100;
-            if (!haveLinkOrTape(*this, nodes[mid[i]].id, nodes[mid[j]].id, &rssi)) continue;
-            LinkRange lr = linkRange(nodes[mid[i]].id, nodes[mid[j]].id, (float)rssi, range, tapes, nTapes);
+            uint16_t ia = m.nodes[mid[i]].id, ib = m.nodes[mid[j]].id;
+            if (!haveLinkOrTape(m, ia, ib, &rssi)) continue;
+            LinkRange lr = linkRange(ia, ib, (float)rssi, m.range, m.tapes, m.nTapes);
             if (!lr.valid || lr.meters <= 0) continue;
             dist[i * nm + j] = dist[j * nm + i] = lr.meters;
             nDist++;
-            if (lr.tape) anyTape = true;
+            if (lr.tape) *anyTape = true;
         }
-    if (anyTape) metricCalibrated = true;
+    return nDist;
+}
 
-    float metX[kMaxNodes] = {}, metY[kMaxNodes] = {};
-    bool hasMet[kMaxNodes] = {};
-    bool usedMds = false;
-    if (nm >= 2 && nDist >= nm - 1) {
-        float mx[kMdsMax], my[kMdsMax];
-        if (mdsLayout(dist, nm, mx, my)) {
-            int origin = 0, dir = nm > 1 ? 1 : 0;
-            int foundNum1 = -1, foundBase = -1, foundLow = 0;
-            uint16_t bestId = 0xffff;
-            for (int i = 0; i < nm; i++) {
-                const MapNode& n = nodes[mid[i]];
-                if (n.nodeNum == 1) foundNum1 = i;
-                if (n.id == baseId) foundBase = i;
-                if (n.id < bestId) { bestId = n.id; foundLow = i; }
-            }
-            origin = foundNum1 >= 0 ? foundNum1 : (foundBase >= 0 ? foundBase : foundLow);
-            for (int i = 0; i < nm; i++)
-                if (i != origin) { dir = i; break; }
-            for (int i = 0; i < nm; i++)
-                if (i != origin && nodes[mid[i]].nodeNum == 2) { dir = i; break; }
-            alignLayout(mx, my, nm, origin, dir, layoutBearingDeg);
-            for (int i = 0; i < nm; i++) {
-                metX[mid[i]] = mx[i];
-                metY[mid[i]] = my[i];
-                hasMet[mid[i]] = true;
-            }
-            usedMds = true;
-            metricReady = true;
-        }
+// MDS frame anchors: origin = node 1, else the base, else the lowest id; direction = node 2,
+// else the first other node.
+static void mdsAnchors(const PerimMap& m, const int* mid, int nm, int* origin, int* dir) {
+    int foundNum1 = -1, foundBase = -1, foundLow = 0;
+    uint16_t bestId = 0xffff;
+    for (int i = 0; i < nm; i++) {
+        const MapNode& n = m.nodes[mid[i]];
+        if (n.nodeNum == 1) foundNum1 = i;
+        if (n.id == m.baseId) foundBase = i;
+        if (n.id < bestId) { bestId = n.id; foundLow = i; }
     }
+    *origin = foundNum1 >= 0 ? foundNum1 : (foundBase >= 0 ? foundBase : foundLow);
+    *dir = nm > 1 ? 1 : 0;
+    for (int i = 0; i < nm; i++)
+        if (i != *origin) { *dir = i; break; }
+    for (int i = 0; i < nm; i++)
+        if (i != *origin && m.nodes[mid[i]].nodeNum == 2) { *dir = i; break; }
+}
 
-    // Boundary ring in slot order (Auto includes the base; explicit shapes do not).
-    int ring[kMaxNodes], nr = 0;
-    for (int s = 0; s < nSlots && nr < kMaxNodes; s++) {
-        uint16_t id = occupant(s);
+// Distances -> MDS -> aligned metres (needs a spanning number of distances).
+static void metricMds(PerimMap& m, MetricFit& f) {
+    int mid[kMdsMax], nm = 0;
+    for (int k = 0; k < f.nUsed && nm < kMdsMax; k++) mid[nm++] = f.usedIdx[k];
+    float dist[kMdsMax * kMdsMax];
+    bool anyTape = false;
+    int nDist = metricDistances(m, mid, nm, dist, &anyTape);
+    if (anyTape) m.metricCalibrated = true;
+    if (nm < 2 || nDist < nm - 1) return;
+    float mx[kMdsMax], my[kMdsMax];
+    if (!mdsLayout(dist, nm, mx, my)) return;
+    int origin = 0, dir = 0;
+    mdsAnchors(m, mid, nm, &origin, &dir);
+    alignLayout(mx, my, nm, origin, dir, m.layoutBearingDeg);
+    for (int i = 0; i < nm; i++) {
+        f.metX[mid[i]] = mx[i];
+        f.metY[mid[i]] = my[i];
+        f.hasMet[mid[i]] = true;
+    }
+    f.usedMds = true;
+    m.metricReady = true;
+}
+
+// Boundary ring in slot order (Auto includes the base; explicit shapes do not).
+static void metricRing(const PerimMap& m, MetricFit& f) {
+    f.nr = 0;
+    for (int s = 0; s < m.nSlots && f.nr < kMaxNodes; s++) {
+        uint16_t id = m.occupant(s);
         if (!id) continue;
-        int i = findNode(id);
+        int i = m.findNode(id);
         if (i < 0) continue;
-        if (shape != SHAPE_AUTO && id == baseId) continue;
-        ring[nr++] = i;
+        if (m.shape != SHAPE_AUTO && id == m.baseId) continue;
+        f.ring[f.nr++] = i;
     }
+}
 
-    nSides = (nr <= 1) ? 0 : (nr == 2 ? 1 : nr);
-    float sumSide = 0;
-    int nSideGot = 0;
-    for (int k = 0; k < nSides; k++) {
-        int ia = ring[k];
-        int ib = ring[nr == 2 ? 1 : (k + 1) % nr];
-        sideA[k] = nodes[ia].id;
-        sideB[k] = nodes[ib].id;
-        int8_t rssi = -100;
-        bool got = haveLinkOrTape(*this, nodes[ia].id, nodes[ib].id, &rssi);
-        if (got) {
-            LinkRange lr = linkRange(nodes[ia].id, nodes[ib].id, (float)rssi, range, tapes, nTapes);
-            if (lr.valid) {
-                sideM[k] = lr.meters;
-                sideUnc[k] = lr.uncert;
-                sideTape[k] = lr.tape;
-                if (lr.tape) metricCalibrated = true;
-                sumSide += lr.meters;
-                nSideGot++;
-                continue;
-            }
-        }
-        if (hasMet[ia] && hasMet[ib]) {
-            float dx = metX[ia] - metX[ib], dy = metY[ia] - metY[ib];
-            sideM[k] = sqrtf(dx * dx + dy * dy);
-            sideUnc[k] = rangeAbsUncert(sideM[k], range);
-            sumSide += sideM[k];
-            nSideGot++;
+// One ring side: tape / RSSI estimate if the pair is heard, else the MDS distance.
+static void metricSide(PerimMap& m, MetricFit& f, int k, int ia, int ib) {
+    m.sideA[k] = m.nodes[ia].id;
+    m.sideB[k] = m.nodes[ib].id;
+    int8_t rssi = -100;
+    if (haveLinkOrTape(m, m.nodes[ia].id, m.nodes[ib].id, &rssi)) {
+        LinkRange lr = linkRange(m.nodes[ia].id, m.nodes[ib].id, (float)rssi, m.range, m.tapes, m.nTapes);
+        if (lr.valid) {
+            m.sideM[k] = lr.meters;
+            m.sideUnc[k] = lr.uncert;
+            m.sideTape[k] = lr.tape;
+            if (lr.tape) m.metricCalibrated = true;
+            f.sumSide += lr.meters;
+            f.nSideGot++;
+            return;
         }
     }
+    if (f.hasMet[ia] && f.hasMet[ib]) {
+        float dx = f.metX[ia] - f.metX[ib], dy = f.metY[ia] - f.metY[ib];
+        m.sideM[k] = sqrtf(dx * dx + dy * dy);
+        m.sideUnc[k] = rangeAbsUncert(m.sideM[k], m.range);
+        f.sumSide += m.sideM[k];
+        f.nSideGot++;
+    }
+}
 
-    if (nr >= 3 && usedMds) {
+static void metricSides(PerimMap& m, MetricFit& f) {
+    const int nr = f.nr;
+    m.nSides = (nr <= 1) ? 0 : (nr == 2 ? 1 : nr);
+    f.sumSide = 0;
+    f.nSideGot = 0;
+    for (int k = 0; k < m.nSides; k++) metricSide(m, f, k, f.ring[k], f.ring[nr == 2 ? 1 : (k + 1) % nr]);
+}
+
+// Area / perimeter: MDS polygon, else the sum of sides, else a regular polygon of the mean side.
+static void metricAreaPerim(PerimMap& m, const MetricFit& f) {
+    const int nr = f.nr;
+    if (nr >= 3 && f.usedMds) {
         float rx[kMaxNodes], ry[kMaxNodes];
         int ok = 0;
         for (int k = 0; k < nr; k++) {
-            if (!hasMet[ring[k]]) { ok = 0; break; }
-            rx[ok] = metX[ring[k]];
-            ry[ok] = metY[ring[k]];
+            if (!f.hasMet[f.ring[k]]) { ok = 0; break; }
+            rx[ok] = f.metX[f.ring[k]];
+            ry[ok] = f.metY[f.ring[k]];
             ok++;
         }
         if (ok == nr) {
-            areaM2 = shoelaceArea(rx, ry, nr);
-            perimM = polygonPerimeter(rx, ry, nr);
+            m.areaM2 = shoelaceArea(rx, ry, nr);
+            m.perimM = polygonPerimeter(rx, ry, nr);
         }
     }
-    if (perimM <= 0 && nSideGot > 0) {
-        perimM = 0;
-        for (int k = 0; k < nSides; k++) perimM += sideM[k];
+    if (m.perimM <= 0 && f.nSideGot > 0) {
+        m.perimM = 0;
+        for (int k = 0; k < m.nSides; k++) m.perimM += m.sideM[k];
     }
     // Regular-polygon estimate from the mean ring side. Used when MDS was not
     // available, and also when MDS collapsed to a near-zero area (a 4-cycle
     // of equal sides with no diagonals is under-constrained).
-    if (nr >= 3 && nSideGot == nSides && nSideGot > 0) {
-        float mean = sumSide / nSideGot;
+    if (nr >= 3 && f.nSideGot == m.nSides && f.nSideGot > 0) {
+        float mean = f.sumSide / f.nSideGot;
         float ringP = mean * (float)nr;
         float apothem = mean / (2.f * tanf(kPi / (float)nr));
         float regularA = 0.5f * ringP * apothem;
-        if (perimM <= 0) perimM = ringP;
-        if (areaM2 < regularA * 0.25f) areaM2 = regularA;
+        if (m.perimM <= 0) m.perimM = ringP;
+        if (m.areaM2 < regularA * 0.25f) m.areaM2 = regularA;
     }
-    if (nr == 2 && nSideGot >= 1) {
-        areaM2 = 0;
-        perimM = sideM[0];
+    if (nr == 2 && f.nSideGot >= 1) {
+        m.areaM2 = 0;
+        m.perimM = m.sideM[0];
     }
-    if (nSideGot > 0 || usedMds) metricReady = true;
+    if (f.nSideGot > 0 || f.usedMds) m.metricReady = true;
+}
 
-    // Metre coordinates relative to the layout origin (node 1 / base / lowest id).
+// Layout origin for metre coordinates: node 1, else the base, else the lowest id.
+static int metricOrigin(const PerimMap& m, const MetricFit& f) {
     int origI = -1;
     uint16_t bestId = 0xffff;
     int foundNum1 = -1, foundBase = -1;
-    for (int k = 0; k < nUsed; k++) {
-        int i = usedIdx[k];
-        if (nodes[i].nodeNum == 1) foundNum1 = i;
-        if (nodes[i].id == baseId) foundBase = i;
-        if (nodes[i].id < bestId) { bestId = nodes[i].id; origI = i; }
+    for (int k = 0; k < f.nUsed; k++) {
+        int i = f.usedIdx[k];
+        if (m.nodes[i].nodeNum == 1) foundNum1 = i;
+        if (m.nodes[i].id == m.baseId) foundBase = i;
+        if (m.nodes[i].id < bestId) { bestId = m.nodes[i].id; origI = i; }
     }
     if (foundNum1 >= 0) origI = foundNum1;
     else if (foundBase >= 0) origI = foundBase;
-    if (usedMds) {
-        for (int k = 0; k < nUsed; k++) {
-            int i = usedIdx[k];
-            if (!hasMet[i]) { nodes[i].hasMetric = false; continue; }
-            float ox = origI >= 0 && hasMet[origI] ? metX[origI] : 0;
-            float oy = origI >= 0 && hasMet[origI] ? metY[origI] : 0;
-            nodes[i].xm = metX[i] - ox;
-            nodes[i].ym = metY[i] - oy;
-            nodes[i].hasMetric = true;
-        }
-    } else if (nSideGot > 0 && origI >= 0) {
-        float sumPx = 0;
-        int nPx = 0;
-        for (int k = 0; k < nSides; k++) {
-            int ia = findNode(sideA[k]), ib = findNode(sideB[k]);
-            if (ia < 0 || ib < 0 || sideM[k] <= 0) continue;
-            float px = (float)(nodes[ia].x - nodes[ib].x);
-            float py = (float)(nodes[ia].y - nodes[ib].y);
-            float plen = sqrtf(px * px + py * py);
-            if (plen < 1.f) continue;
-            sumPx += sideM[k] / plen;
-            nPx++;
-        }
-        float sc = nPx > 0 ? (sumPx / nPx) : 0;
-        if (sc > 0) {
-            float ox = (float)nodes[origI].x, oy = (float)nodes[origI].y;
-            for (int k = 0; k < nUsed; k++) {
-                int i = usedIdx[k];
-                nodes[i].xm = ((float)nodes[i].x - ox) * sc;
-                nodes[i].ym = ((float)nodes[i].y - oy) * sc;
-                nodes[i].hasMetric = true;
-            }
-        } else {
-            for (int k = 0; k < nUsed; k++) nodes[usedIdx[k]].hasMetric = false;
-        }
-    } else {
-        for (int k = 0; k < nUsed; k++) nodes[usedIdx[k]].hasMetric = false;
-    }
+    return origI;
+}
 
-    // Auto: fit MDS metres into the map for unlocked, unplaced nodes. Manual
-    // slots and freeform positions stay put. Explicit shapes keep the base-at-
-    // centre slot layout so existing arrangements remain stable.
-    if (shape == SHAPE_AUTO && usedMds) {
-        float cx = 0, cy = 0;
-        int c = 0;
-        for (int k = 0; k < nUsed; k++) {
-            int i = usedIdx[k];
-            if (!hasMet[i]) continue;
-            cx += metX[i];
-            cy += metY[i];
-            c++;
+static void clearMetricFlags(PerimMap& m, const MetricFit& f) {
+    for (int k = 0; k < f.nUsed; k++) m.nodes[f.usedIdx[k]].hasMetric = false;
+}
+
+// No MDS: metres per map unit from the estimated sides vs their on-map length (0 = none).
+static float sideScale(const PerimMap& m) {
+    float sumPx = 0;
+    int nPx = 0;
+    for (int k = 0; k < m.nSides; k++) {
+        int ia = m.findNode(m.sideA[k]), ib = m.findNode(m.sideB[k]);
+        if (ia < 0 || ib < 0 || m.sideM[k] <= 0) continue;
+        float px = (float)(m.nodes[ia].x - m.nodes[ib].x);
+        float py = (float)(m.nodes[ia].y - m.nodes[ib].y);
+        float plen = sqrtf(px * px + py * py);
+        if (plen < 1.f) continue;
+        sumPx += m.sideM[k] / plen;
+        nPx++;
+    }
+    return nPx > 0 ? (sumPx / nPx) : 0;
+}
+
+// Metre coordinates relative to the layout origin (node 1 / base / lowest id).
+static void metricNodeCoords(PerimMap& m, const MetricFit& f) {
+    int origI = metricOrigin(m, f);
+    if (f.usedMds) {
+        for (int k = 0; k < f.nUsed; k++) {
+            int i = f.usedIdx[k];
+            if (!f.hasMet[i]) { m.nodes[i].hasMetric = false; continue; }
+            float ox = origI >= 0 && f.hasMet[origI] ? f.metX[origI] : 0;
+            float oy = origI >= 0 && f.hasMet[origI] ? f.metY[origI] : 0;
+            m.nodes[i].xm = f.metX[i] - ox;
+            m.nodes[i].ym = f.metY[i] - oy;
+            m.nodes[i].hasMetric = true;
         }
-        if (c > 0) { cx /= c; cy /= c; }
-        float rmax = 0.01f;
-        for (int k = 0; k < nUsed; k++) {
-            int i = usedIdx[k];
-            if (!hasMet[i]) continue;
-            float dx = metX[i] - cx, dy = metY[i] - cy;
-            float r = sqrtf(dx * dx + dy * dy);
-            if (r > rmax) rmax = r;
-        }
-        float sc = (kMapSize * 0.40f) / rmax;
-        for (int k = 0; k < nUsed; k++) {
-            int i = usedIdx[k];
-            if (!hasMet[i] || nodes[i].placed || nodes[i].slotLocked) continue;
-            int xx = (int)(kMapSize / 2.f + (metX[i] - cx) * sc + 0.5f);
-            int yy = (int)(kMapSize / 2.f + (metY[i] - cy) * sc + 0.5f);
-            if (xx < 0) xx = 0;
-            if (yy < 0) yy = 0;
-            if (xx > kMapSize) xx = kMapSize;
-            if (yy > kMapSize) yy = kMapSize;
-            setLogical(nodes[i], (int16_t)xx, (int16_t)yy);
-        }
+        return;
+    }
+    if (f.nSideGot <= 0 || origI < 0) { clearMetricFlags(m, f); return; }
+    float sc = sideScale(m);
+    if (sc <= 0) { clearMetricFlags(m, f); return; }
+    float ox = (float)m.nodes[origI].x, oy = (float)m.nodes[origI].y;
+    for (int k = 0; k < f.nUsed; k++) {
+        int i = f.usedIdx[k];
+        m.nodes[i].xm = ((float)m.nodes[i].x - ox) * sc;
+        m.nodes[i].ym = ((float)m.nodes[i].y - oy) * sc;
+        m.nodes[i].hasMetric = true;
+    }
+}
+
+// Auto: fit MDS metres into the map for unlocked, unplaced nodes. Manual
+// slots and freeform positions stay put. Explicit shapes keep the base-at-
+// centre slot layout so existing arrangements remain stable.
+static void metricFitAuto(PerimMap& m, const MetricFit& f) {
+    if (m.shape != SHAPE_AUTO || !f.usedMds) return;
+    float cx = 0, cy = 0;
+    int c = 0;
+    for (int k = 0; k < f.nUsed; k++) {
+        int i = f.usedIdx[k];
+        if (!f.hasMet[i]) continue;
+        cx += f.metX[i];
+        cy += f.metY[i];
+        c++;
+    }
+    if (c > 0) { cx /= c; cy /= c; }
+    float rmax = 0.01f;
+    for (int k = 0; k < f.nUsed; k++) {
+        int i = f.usedIdx[k];
+        if (!f.hasMet[i]) continue;
+        float dx = f.metX[i] - cx, dy = f.metY[i] - cy;
+        float r = sqrtf(dx * dx + dy * dy);
+        if (r > rmax) rmax = r;
+    }
+    float sc = (kMapSize * 0.40f) / rmax;
+    for (int k = 0; k < f.nUsed; k++) {
+        int i = f.usedIdx[k];
+        if (!f.hasMet[i] || m.nodes[i].placed || m.nodes[i].slotLocked) continue;
+        int xx = (int)(kMapSize / 2.f + (f.metX[i] - cx) * sc + 0.5f);
+        int yy = (int)(kMapSize / 2.f + (f.metY[i] - cy) * sc + 0.5f);
+        if (xx < 0) xx = 0;
+        if (yy < 0) yy = 0;
+        if (xx > kMapSize) xx = kMapSize;
+        if (yy > kMapSize) yy = kMapSize;
+        setLogical(m, m.nodes[i], (int16_t)xx, (int16_t)yy);
     }
     // When MDS is unavailable, Auto keeps the regular-polygon slot positions
     // (already assigned). Mean estimated sides still feed area / perimeter above.
+}
+
+void PerimMap::applyMetricLayout() {
+    metricClear(*this);
+    MetricFit f;
+    for (int i = 0; i < kMaxNodes; i++)
+        if (nodes[i].used) f.usedIdx[f.nUsed++] = i;
+    if (f.nUsed < 2) return;
+    metricMds(*this, f);
+    metricRing(*this, f);
+    metricSides(*this, f);
+    metricAreaPerim(*this, f);
+    metricNodeCoords(*this, f);
+    metricFitAuto(*this, f);
 }
 
 void PerimMap::tickGrid(uint32_t nowMs) {

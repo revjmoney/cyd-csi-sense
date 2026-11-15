@@ -299,8 +299,14 @@ static void handleSerial() {
         int v;
         if (!strcmp(line, "status")) printStatus();
         else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; settingsSave(S); ESP.restart(); }
-        else if (sscanf(line, "tx %d", &v) == 1) { S.txHz = v; settingsSave(S); }
-        else if (sscanf(line, "ping %d", &v) == 1) { S.pingHz = v; settingsSave(S); ESP.restart(); }
+        else if (sscanf(line, "tx %d", &v) == 1) {
+            if (txHzValid(v)) { S.txHz = v; settingsSave(S); }
+            else Serial.printf("[helper] tx %d rejected: range %d..%d Hz\n", v, kTxHzMin, kTxHzMax);
+        }
+        else if (sscanf(line, "ping %d", &v) == 1) {
+            if (pingHzValid(v)) { S.pingHz = v; settingsSave(S); ESP.restart(); }
+            else Serial.printf("[helper] ping %d rejected: range %d..%d Hz\n", v, kPingHzMin, kPingHzMax);
+        }
         else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsSave(S); ESP.restart(); }
         else if (!strcmp(line, "csv on")) s_csv = true;
         else if (!strcmp(line, "csv off")) s_csv = false;

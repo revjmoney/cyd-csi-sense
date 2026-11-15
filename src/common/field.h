@@ -13,6 +13,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "perim_geom.h"
+
 namespace csi {
 namespace field {
 
@@ -169,7 +171,8 @@ bool calFit(const CalSample* s, int n, float nDefault, float* rssi0At1m, float* 
 // ---------------- learn-the-empty-area threshold ----------------
 // Quiet-window peak of the raw link score (1.0 = the node's own threshold) -> per-link
 // threshold so that peak (times the link's sensitivity) sits below 1/margin.
-float learnThreshold(float quietPeak, float sens, float margin = 1.3f);
+// Lives in the map core (perim_geom) so perimeter does not depend on field; re-exported here.
+using perim::learnThreshold;
 
 }  // namespace field
 }  // namespace csi

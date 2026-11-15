@@ -369,5 +369,14 @@ void gridTick(GridCell* cells, int n, uint32_t dtMs, float moveThr, float occThr
     }
 }
 
+// "Learn empty area": threshold from the quiet-window peak (map core, used by PerimMap).
+float learnThreshold(float quietPeak, float sens, float margin) {
+    if (sens <= 0) sens = 1;
+    float t = quietPeak * sens * margin;
+    if (t < 1.0f) t = 1.0f;
+    if (t > 12.0f) t = 12.0f;
+    return t;
+}
+
 }  // namespace perim
 }  // namespace csi

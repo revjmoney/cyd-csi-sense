@@ -7,6 +7,7 @@
 #include <WebServer.h>
 
 #include "engine.h"
+#include "json_esc.h"
 #include "perim_base.h"
 #include "web_field.h"
 #include "web_index_gz.h"
@@ -47,7 +48,9 @@ static void sendState() {
     app::zonesLock();
     ZoneModel& m = app::zones();
     for (int z = 0; z < m.count; z++) {
-        snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%u,\"y\":%u,\"s\":%u}", z ? "," : "", m.zones[z].name, m.zones[z].x,
+        char zn[jsonEscCap(kZoneNameLen)];
+        jsonEscape(zn, sizeof(zn), m.zones[z].name);
+        snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%u,\"y\":%u,\"s\":%u}", z ? "," : "", zn, m.zones[z].x,
                  m.zones[z].y, m.zones[z].n);
         o += b;
     }
@@ -74,12 +77,14 @@ static void sendWave() {
 // PERIMETER map: nodes, links (score), contact estimate and trail, all in map units 0..1000
 static void sendPerim() {
     static perim::PerimMap* mp = nullptr;  // heap: static DRAM is tight
+    static perim::MapMorph* dp = nullptr;  // on-screen positions (glide), heap too
     if (!mp) mp = new perim::PerimMap;
+    if (!dp) dp = new perim::MapMorph;
     perim::PerimMap& m = *mp;
     String o;
     char b[512];
     if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
-    app::perimCopy(m);
+    app::perimCopy(m, dp);
     uint32_t now = millis();
     snprintf(b, sizeof(b),
              "{\"on\":true,\"base\":%u,\"shape\":\"%s\",\"resolved\":\"%s\",\"circleN\":%u,"
@@ -100,12 +105,13 @@ static void sendPerim() {
              m.grid.nDiv, m.grid.nWedge, m.grid.nRing, m.layoutBearingDeg);
     o += b;
     bool first = true;
-    for (auto& n : m.nodes) {
+    for (int i = 0; i < perim::kMaxNodes; i++) {
+        const perim::MapNode& n = m.nodes[i];
         if (!n.used) continue;
         snprintf(b, sizeof(b),
                  "%s{\"id\":%u,\"x\":%d,\"y\":%d,\"v\":%u,\"h\":%u,\"age\":%u,\"num\":%u,\"slot\":%d,"
                  "\"locked\":%s,\"placed\":%s,\"scr\":%s}",
-                 first ? "" : ",", n.id, n.hadPos ? n.dx : n.x, n.hadPos ? n.dy : n.y, n.vbat, n.hops,
+                 first ? "" : ",", n.id, dp->x(m, i), dp->y(m, i), n.vbat, n.hops,
                  (unsigned)(n.lastMs ? (now - n.lastMs) / 1000 : 9999), n.nodeNum, (int)n.slot,
                  n.slotLocked ? "true" : "false", n.placed ? "true" : "false",
                  app::perimNodeDisplayOn(n.id) ? "true" : "false");

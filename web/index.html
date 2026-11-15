@@ -231,7 +231,7 @@ async function field(){try{F=await j('/api/field')}catch(e){return}
  $('linfo').textContent=F.learning?`learning... ${F.learnLeft}s left - stay out of the area`:F.learned>=0?`learned ${F.learned} links this boot`:'';
  const w=F.wiz;$('wstep').textContent=w.step+(w.n?` ${w.i+1}/${w.n}`:'');
  $('wmsg').textContent=w.n&&w.step!='OFF'?`pair ${nn(w.na,w.a)} - ${nn(w.nb,w.b)}: `+(w.step=='STAND AT A'?`stand at ${nn(w.na,w.a)}, then NEXT`:w.step=='WALK TO B'?`walk to ${nn(w.nb,w.b)} across the link, then NEXT`:w.step=='AT B: CAL'?`at ${nn(w.nb,w.b)}: enter the tape distance, CAL`:''):'';
- $('winfo').textContent=w.step=='OFF'?'':`walk peak ${w.peak.toFixed(2)} ${w.tripped?'(tripped)':'(did not trip)'} · ${w.samples} RSSI samples ${w.samples?w.rssi.toFixed(1)+' dBm':''} ${w.msg}`;
+ $('winfo').textContent=w.step=='OFF'?'':`walk peak ${w.peak.toFixed(2)} ${w.tripped?'(tripped)':'(did not trip)'} · ${w.samples} RSSI samples ${w.samples?w.rssi.toFixed(1)+' dBm':''} ${w.msg}${w.dropped?` · ${w.dropped} more pair(s) did not fit the list`:''}`;
  if(w.step=='AT B: CAL'&&document.activeElement!==$('wm')&&!$('wm').value&&w.suggest>0)$('wm').value=w.suggest.toFixed(1);
  $('wfit').textContent=F.fit.valid?`fit: ${F.fit.rssi0.toFixed(1)} dBm @1m, n ${F.fit.n.toFixed(2)}, rms ${F.fit.rms.toFixed(1)} dB (${F.fit.samples} samples) - ranges est. ±`:'no CAL samples: ranges are uncalibrated est. ±';
  schedUI()}
@@ -244,7 +244,8 @@ async function tune(){if(document.activeElement&&document.activeElement.dataset.
  const N={};if(H)H.nodes.forEach(n=>N[n.id]=n.num);
  $('ttb').innerHTML='<tr><th>link</th><th>eff</th><th>sens</th><th>thr</th><th>clear ms</th><th></th></tr>'+T.links.map((l,i)=>
  `<tr><td style="white-space:nowrap">${nn(l.na,l.a)}-${nn(l.nb,l.b)}</td><td><div class="bar" style="width:56px;margin:0"><i style="width:${Math.min(100,l.eff/3*100)}%;background:${l.trip?RD:l.eff>=1?OR:DIM}"></i><b style="left:33%"></b></div>${l.eff.toFixed(2)}</td>`+
- `<td><input data-t=1 id="ts${i}" class="in" style="width:3em" value="${l.sens.toFixed(2)}"></td><td><input data-t=1 id="tt${i}" class="in" style="width:3em" value="${l.thr.toFixed(2)}"></td><td><input data-t=1 id="tc${i}" class="in" style="width:3.6em" value="${l.clear}"></td><td><button data-tu="${i}">SET</button></td></tr>`).join('');
+ `<td><input data-t=1 id="ts${i}" class="in" style="width:3em" value="${l.sens.toFixed(2)}"></td><td><input data-t=1 id="tt${i}" class="in" style="width:3em" value="${l.thr.toFixed(2)}"></td><td><input data-t=1 id="tc${i}" class="in" style="width:3.6em" value="${l.clear}"></td><td><button data-tu="${i}">SET</button></td></tr>`).join('')+
+ (T.tunesDropped?`<tr><td colspan="6" style="color:${RD}">tune table full (${T.tunes}/${T.tunesMax}): ${T.tunesDropped} setting(s) not kept</td></tr>`:'');
  $('ttb').querySelectorAll('button[data-tu]').forEach(b=>b.onclick=()=>{const i=b.dataset.tu,l=T.links[i];post(`/api/tune?a=${l.a}&b=${l.b}&sens=${$('ts'+i).value}&thr=${$('tt'+i).value}&clear=${$('tc'+i).value}`)})}
 function tapes(){if(!PD||!PD.sides||(document.activeElement&&document.activeElement.dataset.tp))return;const N={};PD.nodes.forEach(n=>N[n.id]=n.num);
  $('tptb').innerHTML='<tr><th>pair</th><th>now</th><th>tape</th><th></th></tr>'+PD.sides.map((s,i)=>
