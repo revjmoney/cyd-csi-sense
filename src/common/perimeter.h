@@ -252,7 +252,7 @@ enum LayoutShape : uint8_t {
 };
 const char* shapeName(LayoutShape s);
 LayoutShape shapeFromName(const char* s);  // unknown -> SHAPE_CIRCLE
-// Auto picks a shape from the live node count (incl. the base): 2 line, 3 triangle,
+// Auto picks a shape from the perimeter node count (excluding the control center): 2 line, 3 triangle,
 // 4 square, 5 pentagon, 6 hexagon, 7 heptagon, 8 octagon, more than 8 a circle.
 LayoutShape autoShapeForCount(int nLive);
 LayoutShape resolvedShape(LayoutShape s, int nLive);

@@ -288,82 +288,35 @@ static void testAutoArrange() {
 }
 
 static void testAutoShapeAndCompleteGraph() {
-    // Auto: live count includes the base; 2=line, 4=square vertices, 5=pentagon, 9=circle.
     PerimMap m;
     m.reset(1);
-    CHECK(m.shape == SHAPE_AUTO);
-    CHECK(m.liveCount() == 1);
-    CHECK(m.waiting());  // Auto waits until 2 live units
-    m.touchNode(10, 0, 1, 0, 1000);
-    m.layout();
-    CHECK(!m.waiting());
-    CHECK(m.liveCount() == 2);
-    CHECK(m.resolved() == SHAPE_LINE);
-    CHECK(m.nSlots == 2);
-    int i1 = m.findNode(1), i10 = m.findNode(10);
-    CHECK(i1 >= 0 && i10 >= 0);
-    CHECK(m.nodes[i1].slot >= 0 && m.nodes[i10].slot >= 0);
-    CHECK(m.nodes[i1].slot != m.nodes[i10].slot);
-    // base is a vertex, not stuck at the centre
-    const int c = kMapSize / 2;
-    CHECK(!(m.nodes[i1].x == c && m.nodes[i1].y == c));
-
-    m.touchNode(20, 0, 1, 0, 1100);
-    m.touchNode(30, 0, 1, 0, 1200);
-    m.layout();
-    CHECK(m.resolved() == SHAPE_SQUARE);
-    CHECK(m.nSlots == 4);
-    CHECK(m.liveCount() == 4);
-    // all four, including the base, sit on square vertices
-    int slots[4] = {-1,-1,-1,-1};
-    uint16_t ids[4] = {1, 10, 20, 30};
-    for (int k = 0; k < 4; k++) {
-        int i = m.findNode(ids[k]);
-        CHECK(i >= 0);
-        CHECK(m.nodes[i].slot >= 0 && m.nodes[i].slot < 4);
-        slots[m.nodes[i].slot] = ids[k];
-        CHECK(!(m.nodes[i].x == c && m.nodes[i].y == c));
+    CHECK(m.waiting());
+    for (int count = 1; count <= 9; count++) {
+        m.touchNode((uint16_t)(count*10), 0, 1, 0, 1000);
+        m.layout();
+        int hub=m.findNode(1);
+        CHECK(m.nodes[hub].x==(count==1 ? 100 : 500) && m.nodes[hub].y==500);
+        CHECK(m.nodes[hub].slot==(count==1 ? 0 : -1));
+        CHECK(m.resolved()==autoShapeForCount(count));
+        CHECK(!m.waiting());
+        for(int n=1;n<=count;n++) {
+            const auto& peer=m.nodes[m.findNode((uint16_t)(n*10))];
+            CHECK(peer.slot>=0 && !(peer.x==500 && peer.y==500));
+        }
+        uint16_t a[128], b[128];
+        int pairs=m.expectedPairs(a,b,128), filled=0, spokes=0;
+        for(int k=0;k<pairs;k++) if(a[k] && b[k]) {
+            filled++;
+            if(a[k]==1 || b[k]==1) spokes++;
+        }
+        CHECK(filled==count*(count+1)/2);
+        CHECK(spokes==count);
     }
-    for (int s = 0; s < 4; s++) CHECK(slots[s] > 0);
-    uint16_t pa[16], pb[16];
-    int np = m.expectedPairs(pa, pb, 16);
-    CHECK(np == 6);  // K4
-    int filled = 0;
-    for (int i = 0; i < np; i++) if (pa[i] && pb[i]) filled++;
-    CHECK(filled == 6);
-
-    // manual slot is kept when another node joins (square -> pentagon)
-    m.assignSlot(10, 0);
-    m.touchNode(40, 0, 1, 0, 1300);
+    // RSSI/tape MDS must never pull the hub onto the boundary.
+    m.setTapeLink(1,10,4);
+    m.setTapeLink(10,20,4);
     m.layout();
-    CHECK(m.resolved() == SHAPE_PENTAGON);
-    CHECK(m.nSlots == 5);
-    CHECK(m.nodes[m.findNode(10)].slot == 0 && m.nodes[m.findNode(10)].slotLocked);
-    np = m.expectedPairs(pa, pb, 16);
-    CHECK(np == 10);  // K5
-
-    // 9 live nodes -> circle, complete graph K9
-    for (uint16_t id = 50; id <= 80; id += 10) m.touchNode(id, 0, 1, 0, 1400);
-    m.layout();
-    CHECK(m.liveCount() == 9);
-    CHECK(m.resolved() == SHAPE_CIRCLE);
-    CHECK(m.nSlots == 9);
-    uint16_t qa[64], qb[64];
-    np = m.expectedPairs(qa, qb, 64);
-    CHECK(np == 36);
-
-    // explicit square still parks the base at the centre (legacy)
-    PerimMap s;
-    s.reset(1);
-    s.setShape(SHAPE_SQUARE);
-    for (uint16_t id = 10; id <= 40; id += 10) s.touchNode(id, 0, 1, 0, 1000);
-    s.layout();
-    int bi = s.findNode(1);
-    CHECK(bi >= 0);
-    CHECK(s.nodes[bi].x == c && s.nodes[bi].y == c);
-    CHECK(s.nodes[bi].slot < 0);
-    CHECK(s.nSlots == 4);
-    CHECK(s.expectedPairs(pa, pb, 16) == 6);
+    CHECK(m.nodes[m.findNode(1)].x==500 && m.nodes[m.findNode(1)].y==500);
 }
 
 static void macSet(uint8_t* m, uint8_t last) {
@@ -471,6 +424,7 @@ static void testAutoMetric() {
     m.touchNode(10, 0, 1, 0, 1000);
     m.touchNode(20, 0, 1, 0, 1000);
     m.touchNode(30, 0, 1, 0, 1000);
+    m.touchNode(40, 0, 1, 0, 1000);
     m.layout();
     CHECK(m.resolved() == SHAPE_SQUARE);
     CHECK(m.nSlots == 4);

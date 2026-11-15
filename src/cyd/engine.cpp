@@ -561,6 +561,22 @@ void engineBegin() {
     if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
     zonesLoad();
     radioUp();
+    // A lone, unconfigured control center can use ambient AP frames without a helper.
+    // Keep SETUP > SCAN available so the operator can choose a different authorized AP.
+    if (S.mode == MODE_ROUTER && !s_joined && !s_haveAp) {
+        ApSeen aps[16];
+        int n = radioBeaconScan(aps, 16);
+        Serial.printf("# solo WiFi survey: %d APs; sensing needs received CSI frames\n", n);
+        for (int i=0; i<n; i++) Serial.printf("# AP ch=%u rssi=%d %s\n", aps[i].channel, aps[i].rssi, aps[i].ssid);
+        if (n > 0) {
+            memcpy(S.apBssid, aps[0].bssid, 6);
+            S.channel = aps[0].channel;
+            setVol(s_apMac, aps[0].bssid);
+            s_haveAp = true;
+            radioSetChannel(S.channel);
+            Serial.printf("# solo: using strongest AP on channel %u; SETUP > SCAN to change\n", S.channel);
+        }
+    }
     s_q = xQueueCreate(48, sizeof(RawCsi));
     radioCsiStart(s_q, linkFilter);
     radioPromiscuous(true);

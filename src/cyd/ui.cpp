@@ -1128,7 +1128,7 @@ static void drawHudPanel(const app::Snapshot& s) {
         button(x + 60, 156, 54, 22, "VIEW", GREY);
         button(x, 184, 56, 24, pl, s_hp == HP_IDLE ? AMBER : RED, s_hp != HP_IDLE);
         button(x + 60, 184, 54, 24, "AUTO", GREY);
-        button(x, 212, 114, 24, "REBASELINE", AMBER);
+        button(x, 212, 114, 24, s_pm.liveCount()==1 ? "SOLO WIFI" : "REBASELINE", AMBER);
     } else {
         button(x, 212, 114, 24, "REBASELINE", AMBER);
     }
@@ -1168,7 +1168,12 @@ static void touchHud(int x, int y) {
         app::perimSetView((perim::MapView)v);
     } else if (s_h.perimeter && hit(x, y, px, 184, 56, 24)) { s_hp = s_hp == HP_IDLE ? HP_PICK : HP_IDLE; s_hpSel = -1; }
     else if (s_h.perimeter && hit(x, y, px + 60, 184, 54, 24)) { app::perimRingLayout(); s_hp = HP_IDLE; }
-    else if (hit(x, y, px, 212, 114, 24)) app::engineRebaseline();
+    else if (hit(x, y, px, 212, 114, 24)) {
+        if (s_h.perimeter && s_pm.liveCount()==1) {
+            app::settings().mode=MODE_ROUTER;
+            app::settingsApplyRestart();
+        } else app::engineRebaseline();
+    }
     else if (hit(x, y, kHudX, kHudY, kHudW, kHudH) && s_hp != HP_IDLE) {
         int mx = x - kHudX, my = y - kHudY;
         if (s_hp == HP_PICK) {

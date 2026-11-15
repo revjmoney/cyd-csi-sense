@@ -2,7 +2,7 @@
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
 // Regression test for the applyMetricLayout split and the MapNode -> MapMorph move: the
-// current code must print the same layout trace as the pre-split code (golden file).
+// current code must match the centered-camp layout reference (golden file).
 // Numbers are compared with a small tolerance so a different compiler's float rounding
 // in the last printed digit does not fail it. Run: test/host/run.sh
 #include <math.h>
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
         }
     }
     if (bad) { printf("\n%d layout trace line(s) differ\n", bad); return 1; }
-    printf("layout golden: %d lines identical to the pre-split trace (28 scenarios)\n", lines);
+    printf("layout golden: %d lines match the centered-camp reference (28 scenarios)\n", lines);
     printf("all layout golden tests passed\n");
     return 0;
 }

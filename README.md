@@ -133,15 +133,15 @@ group key. Synthetic radio and CSI model: not measured data.*
   disturbed links. A trail and arrow show the direction of travel; "-> BASE / AWAY" is that trail measured
   against the base's spot on the map.
 - **Layout shapes:** the default on a new install is **Auto**, which picks a polygon from the live node
-  count (including the base): 2 a line, 3 a triangle, 4 a square, 5 a pentagon, 6 a hexagon, 7 a heptagon,
+  count (excluding the centered control node): 2 a line, 3 a triangle, 4 a square, 5 a pentagon, 6 a hexagon, 7 a heptagon,
   8 an octagon, more than 8 a circle. The map morphs when nodes join or leave. You can still pick an
   explicit shape on **SETUP > SHAPE**, on the dashboard, or with the `shape` serial command (saved on the
   CYD). Explicit triangle / square / circle / octagon still park the base in the middle unless you give it
-  a slot, so older layouts stay put. Auto places every live unit, including the base, as a vertex.
+  a slot, so older layouts stay put. With two units, Auto places them at the ends of a line. With three or more, Auto keeps the control node at the camp center and places the other units on perimeter vertices.
 - **Tripwires:** every pair of units that hear each other is a tripwire — the outer edges and the interior
   chords / centre-lines. The HUD and dashboard draw all of those links.
 - **Auto-arrange:** unlocked nodes are placed in nearest-neighbour ring order from the pairwise RSSI graph
-  (falling back to MAC / id order), then, when enough distances exist, a least-squares / MDS fit. Positions
+  (falling back to MAC / id order), Metre estimates use a least-squares / MDS fit while the display keeps the control node centered. Positions
   are **approximate**. Manual slots and freeform taps override Auto and are saved in NVS. **AUTO** (was RING)
   clears manual spots and re-runs auto-arrange. Auto waits only until two live units are up.
 - **Manual placement:** assign a node, by its node number, wire id or MAC, to a shape slot — **SETUP > SLOTS**,
@@ -332,6 +332,10 @@ capped at **25 fps** and runs at the lowest task priority, below the CSI pipelin
 Animations are shown as one frame; the node screens, the Auto-shape morph and the tripwire stickman also have GIFs
 (and the stickman an upscaled MP4 and frame strips) in `docs/media/`. Auto-arrange positions, RSSI ranges and grid
 cells are approximate; figures in these images are DEMO values, labelled est. ± where they show a range.* Dashboard: ![dashboard](docs/media/web-dashboard-demo.png)
+
+## Solo control center
+
+A lone CYD in ROUTER mode with no configured AP passively surveys nearby Wi-Fi and tries CSI sensing from the strongest AP. Use SETUP > SCAN to choose an AP you are authorized to monitor. No password or helper is required for passive frames, but detection needs enough compatible traffic; an idle AP may be too sparse for breathing. WAVE and MOTION show the actual data. SETUP provides the Wi-Fi survey and settings, and serial startup reports the AP survey, channel, dashboard address and free heap. A lone perimeter master offers SOLO WIFI on the HUD to reboot into this mode; select PERIMETER again when adding camp nodes.
 
 ## Using it
 

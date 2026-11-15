@@ -385,7 +385,7 @@ int PerimMap::linkCount() const {
 
 int PerimMap::slotCount() const {
     if (shape == SHAPE_AUTO) {
-        int n = nSlots > 0 ? (int)nSlots : liveCount();
+        int n = nSlots > 0 ? (int)nSlots : readyCount();
         return n < 2 ? 2 : n;
     }
     return shapeSlotCount(shape, circleN);
@@ -461,7 +461,7 @@ uint16_t PerimMap::occupant(int slot) const {
 
 int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
     uint8_t sa[kMaxLinks], sb[kMaxLinks];
-    int nArg = nSlots > 0 ? (int)nSlots : (shape == SHAPE_AUTO ? liveCount() : (int)circleN);
+    int nArg = nSlots > 0 ? (int)nSlots : (shape == SHAPE_AUTO ? readyCount() : (int)circleN);
     LayoutShape s = (shape == SHAPE_AUTO) ? SHAPE_AUTO : shape;
     int n = shapeExpectedPairs(s, nArg, sa, sb, kMaxLinks);
     int o = 0;
@@ -469,6 +469,14 @@ int PerimMap::expectedPairs(uint16_t* a, uint16_t* b, int max) const {
         a[o] = occupant(sa[i]);
         b[o] = occupant(sb[i]);
         o++;
+    }
+    if (shape == SHAPE_AUTO && readyCount() > 1) {
+        for (int slot = 0; slot < nSlots && o < max; slot++) {
+            uint16_t peer = occupant(slot);
+            if (!peer || peer == baseId) continue;
+            a[o] = baseId;
+            b[o++] = peer;
+        }
     }
     return o;
 }
@@ -485,29 +493,41 @@ static void setLogical(PerimMap& pm, MapNode& n, int16_t x, int16_t y) {
 
 // Shape slots. Explicit shapes keep the base in the middle unless it has a
 // manual slot or freeform position. Auto places every live node, including the
-// base, as a vertex of the count-derived polygon. Unlocked nodes are
+// base at the center, with followers on a count-derived polygon. Unlocked nodes are
 // auto-arranged in RSSI ring order (fallback: id/MAC order). Positions from
 // auto-arrange are approximate; applyMetricLayout may then fit RSSI/tape MDS.
 void PerimMap::layout() {
     layoutDirty = false;
     const bool autoMode = (shape == SHAPE_AUTO);
-    int locked = 0, autos = 0, live = 0;
+    if (autoMode && readyCount() == 1) {
+        resolvedShape_ = SHAPE_LINE;
+        nSlots = 2;
+        for (int slot=0; slot<2; slot++) shapeSlotXY(SHAPE_LINE, 2, slot, &slotX[slot], &slotY[slot]);
+        for (auto& node : nodes) if (node.used) {
+            node.slot = node.id == baseId ? 0 : 1;
+            setLogical(*this, node, slotX[node.slot], slotY[node.slot]);
+        }
+        applyMetricLayout();
+        return;
+    }
+
+    int locked = 0, autos = 0;
     int autoIdx[kMaxNodes];
     uint16_t autoIds[kMaxNodes];
     for (int i = 0; i < kMaxNodes; i++) {
         if (!nodes[i].used) continue;
-        live++;
         if (nodes[i].slotLocked) locked++;
         else if (nodes[i].placed) continue;
-        else if (!autoMode && nodes[i].id == baseId) continue;
+        else if (nodes[i].id == baseId) continue;
         else {
             autoIdx[autos] = i;
             autoIds[autos] = nodes[i].id;
             autos++;
         }
     }
-    resolvedShape_ = resolvedShape(shape, live);
-    int want = autoMode ? (live < 2 ? 2 : live) : shapeNeedCount(shape, circleN);
+    const int boundary = readyCount();
+    resolvedShape_ = resolvedShape(shape, boundary);
+    int want = autoMode ? (boundary < 2 ? 2 : boundary) : shapeNeedCount(shape, circleN);
     int ns = want;
     if (!autoMode && shape == SHAPE_CIRCLE && (locked + autos) > ns) ns = locked + autos;
     if (ns < 1) ns = want;
@@ -517,7 +537,7 @@ void PerimMap::layout() {
     for (int s = 0; s < ns; s++) shapeSlotXY(draw, ns, s, &slotX[s], &slotY[s]);
 
     int bi = findNode(baseId);
-    if (!autoMode) {
+    {
         if (bi >= 0 && nodes[bi].slotLocked && nodes[bi].slot >= 0 && nodes[bi].slot < ns) {
             if (!nodes[bi].placed) setLogical(*this, nodes[bi], slotX[nodes[bi].slot], slotY[nodes[bi].slot]);
         } else if (bi >= 0 && !nodes[bi].placed) {
@@ -924,7 +944,7 @@ static void metricMds(PerimMap& m, MetricFit& f) {
     m.metricReady = true;
 }
 
-// Boundary ring in slot order (Auto includes the base; explicit shapes do not).
+// Boundary ring excludes the camp control center.
 static void metricRing(const PerimMap& m, MetricFit& f) {
     f.nr = 0;
     for (int s = 0; s < m.nSlots && f.nr < kMaxNodes; s++) {
@@ -932,7 +952,7 @@ static void metricRing(const PerimMap& m, MetricFit& f) {
         if (!id) continue;
         int i = m.findNode(id);
         if (i < 0) continue;
-        if (m.shape != SHAPE_AUTO && id == m.baseId) continue;
+        if (id == m.baseId && !(m.shape == SHAPE_AUTO && m.readyCount() == 1)) continue;
         f.ring[f.nr++] = i;
     }
 }
@@ -1074,45 +1094,6 @@ static void metricNodeCoords(PerimMap& m, const MetricFit& f) {
     }
 }
 
-// Auto: fit MDS metres into the map for unlocked, unplaced nodes. Manual
-// slots and freeform positions stay put. Explicit shapes keep the base-at-
-// centre slot layout so existing arrangements remain stable.
-static void metricFitAuto(PerimMap& m, const MetricFit& f) {
-    if (m.shape != SHAPE_AUTO || !f.usedMds) return;
-    float cx = 0, cy = 0;
-    int c = 0;
-    for (int k = 0; k < f.nUsed; k++) {
-        int i = f.usedIdx[k];
-        if (!f.hasMet[i]) continue;
-        cx += f.metX[i];
-        cy += f.metY[i];
-        c++;
-    }
-    if (c > 0) { cx /= c; cy /= c; }
-    float rmax = 0.01f;
-    for (int k = 0; k < f.nUsed; k++) {
-        int i = f.usedIdx[k];
-        if (!f.hasMet[i]) continue;
-        float dx = f.metX[i] - cx, dy = f.metY[i] - cy;
-        float r = sqrtf(dx * dx + dy * dy);
-        if (r > rmax) rmax = r;
-    }
-    float sc = (kMapSize * 0.40f) / rmax;
-    for (int k = 0; k < f.nUsed; k++) {
-        int i = f.usedIdx[k];
-        if (!f.hasMet[i] || m.nodes[i].placed || m.nodes[i].slotLocked) continue;
-        int xx = (int)(kMapSize / 2.f + (f.metX[i] - cx) * sc + 0.5f);
-        int yy = (int)(kMapSize / 2.f + (f.metY[i] - cy) * sc + 0.5f);
-        if (xx < 0) xx = 0;
-        if (yy < 0) yy = 0;
-        if (xx > kMapSize) xx = kMapSize;
-        if (yy > kMapSize) yy = kMapSize;
-        setLogical(m, m.nodes[i], (int16_t)xx, (int16_t)yy);
-    }
-    // When MDS is unavailable, Auto keeps the regular-polygon slot positions
-    // (already assigned). Mean estimated sides still feed area / perimeter above.
-}
-
 void PerimMap::applyMetricLayout() {
     metricClear(*this);
     MetricFit f;
@@ -1124,7 +1105,7 @@ void PerimMap::applyMetricLayout() {
     metricSides(*this, f);
     metricAreaPerim(*this, f);
     metricNodeCoords(*this, f);
-    metricFitAuto(*this, f);
+    // Metre estimates do not move the camp control center or polygon slots.
 }
 
 void PerimMap::tickGrid(uint32_t nowMs) {
