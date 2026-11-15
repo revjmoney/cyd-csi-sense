@@ -7,6 +7,7 @@
 // helpers (trip edges, wizard pairs) and learnThreshold living in the map core.
 // Run: test/host/run.sh
 #include <math.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 
@@ -197,7 +198,63 @@ static void testMorph() {
     printf("morph: snap on place, 1 s glide stamped at the tick, copies detached\n");
 }
 
+// Relayed identity advertisements let all nodes in A--B--C choose the same master.
+static void testMeshElection() {
+    for (bool fresh : {false, true}) {
+        ClusterElect e[3];
+        Dedupe seen[3];
+        const GroupKey key = groupKeyFrom("host-mesh-test");
+        uint8_t mac[3][6] = {{0,0,0,0,0,1},{0,0,0,0,0,2},{0,0,0,0,0,3}};
+        e[0].setSelf(1, mac[0], 1, 1, 0);
+        e[1].setSelf(2, mac[1], fresh ? 2 : 3, fresh ? 2 : 3, 0);
+        e[2].setSelf(3, mac[2], fresh ? 0 : 2, fresh ? 0 : 2, 0);
+        for (auto& n : e) n.setListenUntil(4000);
+        for (uint32_t t = 1000; t <= 20000; t += 1000) {
+            for (int src = 0; src < 3; src++) {
+                PAnnounce a = {};
+                a.h = {kMagicP, kPVer, PT_ANNOUNCE, key.id, (uint16_t)(src+1)};
+                a.seq = (uint16_t)(t / 1000);
+                a.ttl = kTtl;
+                memcpy(a.mac, mac[src], 6);
+                a.nodeNum = e[src].selfNum();
+                a.joinSeq = e[src].selfJoinSeq();
+                a.flags = e[src].self.flags;
+                // Two radio hops, retaining origin, identity and sequence.
+                for (int dst = 0; dst < 3; dst++) {
+                    if (dst == src) continue;
+                    PAnnounce wire = a;
+                    if (dst-src == 2 || src-dst == 2) wire.ttl--;
+                    sealFrame((uint8_t*)&wire, sizeof(wire), key);
+                    CHECK(openFrame((uint8_t*)&wire, sizeof(wire), key) == PT_ANNOUNCE);
+                    CHECK(!seen[dst].seen(wire.h.src, wire.seq));
+                    CHECK(seen[dst].seen(wire.h.src, wire.seq));
+                    Announce peer = e[src].self;
+                    e[dst].hear(peer, t);
+                }
+            }
+            for (auto& n : e) n.tick(t);
+            // The elected master can address a remote, unnumbered peer through relays.
+            for (int master=0; master<3; master++) if (e[master].isMaster())
+                for (int dst=0; dst<3; dst++) if (dst!=master && !e[dst].selfJoinSeq()) {
+                    uint32_t js=0;
+                    uint8_t num=e[master].assignNext((uint16_t)(dst+1), mac[dst], &js);
+                    PCtrl c = {};
+                    c.h={kMagicP,kPVer,PT_CTRL,key.id,(uint16_t)(master+1)};
+                    c.seq=(uint16_t)t; c.ttl=kTtl-1; c.cmd=PC_ASSIGN;
+                    c.target=(uint16_t)(dst+1); c.nodeNum=num; c.joinSeq=js;
+                    sealFrame((uint8_t*)&c,sizeof(c),key);
+                    CHECK(openFrame((uint8_t*)&c,sizeof(c),key)==PT_CTRL);
+                    e[dst].applyAssign(c.nodeNum,c.joinSeq);
+                }
+        }
+        CHECK(e[0].isMaster() && !e[1].isMaster() && !e[2].isMaster());
+        CHECK(e[2].selfNum() != 0 && e[2].masterId() == 1);
+    }
+    printf("mesh: relayed identities converge; remote assignments authenticated\n");
+}
+
 int main() {
+    testMeshElection();
     testTuneCap();
     testWizardPairs();
     testTripEdges();

@@ -34,11 +34,11 @@ constexpr int kMaxLinks = 128;   // undirected links on the base map (all hearin
 constexpr int kMaxEntries = 12;  // links per summary (= kMaxNbr)
 constexpr uint8_t kTtl = 8;      // max hops a summary travels
 constexpr uint16_t kMagicP = 0x4D50;  // "PM"
-constexpr uint8_t kPVer = 2;
+constexpr uint8_t kPVer = 3;
 constexpr int kMapSize = 1000;   // map units, square
 constexpr int kTrailMax = 24;
 
-enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3, PT_LAYOUT = 4, PT_STATE = 5, PT_HEALTH = 6 };
+enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3, PT_LAYOUT = 4, PT_STATE = 5, PT_HEALTH = 6, PT_ANNOUNCE = 7 };
 enum PFlags : uint8_t {
     PF_BASE = 1, PF_LOWPOWER = 2, PF_NODE_BUILD = 4,
     PF_HAS_DISPLAY = 8, PF_DISP_ON = 16
@@ -71,11 +71,22 @@ struct __attribute__((packed)) PBeacon {
     uint32_t joinSeq;     // 1 = first to join, 0 = unassigned; lower wins master election
     uint64_t tag;
 };
+// Election advertisements preserve the origin across relays; MAC breaks join-order ties.
+struct __attribute__((packed)) PAnnounce {
+    PHeader h;
+    uint16_t seq;
+    uint8_t ttl, mac[6], nodeNum;
+    uint32_t joinSeq;
+    uint8_t flags;
+    uint64_t tag;
+};
 // PC_OUT: master -> one node: nodeNum = GPIO (0xff none), disp = OutKind | activeLow << 4,
-// joinSeq = alert mask. Single hop, best effort; the node reports its pin in PT_HEALTH.
+// joinSeq = alert mask. TTL-limited flood, best effort; the node reports its pin in PT_HEALTH.
 enum PCtrlCmd : uint8_t { PC_JOIN = 1, PC_ASSIGN = 2, PC_DISP = 3, PC_OUT = 4 };
 struct __attribute__((packed)) PCtrl {
     PHeader h;
+    uint16_t seq;
+    uint8_t ttl;
     uint8_t cmd, nodeNum;
     uint16_t target;      // wire id; 0 = all (PC_DISP)
     uint32_t joinSeq;
@@ -466,6 +477,8 @@ public:
     void* moveCtx = nullptr;
 
 private:
+    struct ContactScratch { float ax, ay, bx, by, w; uint16_t a, b; };
+    ContactScratch contactScratch_[kMaxLinks];
     int ensureNode(uint16_t id, uint32_t nowMs);
     int ensureLink(uint16_t a, uint16_t b);
     void applyMetricLayout();

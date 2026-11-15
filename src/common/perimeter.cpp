@@ -4,6 +4,7 @@
 // PERIMETER MODE core, see perimeter.h. SipHash-2-4 follows the reference description by
 // Jean-Philippe Aumasson and Daniel J. Bernstein (public domain / CC0 reference code).
 #include "perimeter.h"
+#include <new>
 
 #include <math.h>
 #include <string.h>
@@ -91,6 +92,8 @@ uint8_t openFrame(const uint8_t* buf, size_t len, const GroupKey& g) {
         if (len < summarySize(0)) return 0;
         uint8_t n = buf[sizeof(PSummaryHead) - 1];
         if (n > kMaxEntries || len != summarySize(n)) return 0;
+    } else if (h.type == PT_ANNOUNCE) {
+        if (len != sizeof(PAnnounce)) return 0;
     } else if (h.type == PT_CTRL) {
         if (len != sizeof(PCtrl)) return 0;
     } else if (h.type == PT_STATE) {
@@ -257,7 +260,8 @@ float MapLink::score(uint32_t nowMs) const {
 void PerimMap::reset(uint16_t id) {
     MoveFn fn = moveFn;
     void* ctx = moveCtx;
-    *this = PerimMap();
+    this->~PerimMap();
+    new (this) PerimMap;
     moveFn = fn;
     moveCtx = ctx;
     baseId = id;
@@ -623,8 +627,7 @@ void PerimMap::update(uint32_t nowMs) {
         learnDone = true;
         learnUntilMs = 0;
     }
-    struct D { float ax, ay, bx, by, w; uint16_t a, b; };
-    D d[kMaxLinks];
+    auto& d = contactScratch_;
     int nd = 0;
     float best = 0;
     contact.linkA = contact.linkB = 0;

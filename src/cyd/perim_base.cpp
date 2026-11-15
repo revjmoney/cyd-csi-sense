@@ -368,6 +368,7 @@ void perimCopy(PerimMap& out, MapMorph* disp) {
 }
 
 void perimPlace(uint16_t id, int x, int y) {
+    if (!s_active || !s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_map->place(id, x, y);
     saveLayout();
@@ -375,6 +376,7 @@ void perimPlace(uint16_t id, int x, int y) {
 }
 
 void perimAssignSlot(uint16_t id, int slot) {
+    if (!s_active || !s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_map->assignSlot(id, slot);
     s_map->layout();
@@ -405,6 +407,7 @@ LayoutShape perimShape() { return s_shape; }
 int perimCircleN() { return s_circleN; }
 
 void perimAutoLayout() {
+    if (!s_active || !s_mux) return;
     xSemaphoreTake(s_mux, portMAX_DELAY);
     s_map->clearSlots();
     s_map->layout();

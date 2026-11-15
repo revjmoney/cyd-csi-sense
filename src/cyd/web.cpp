@@ -176,6 +176,7 @@ void begin() {
         s_srv.send(200, "application/json", "{\"ok\":true}");
     });
     s_srv.on("/api/perim/slot", HTTP_POST, [] {
+        if (!app::perimActive()) { s_srv.send(409, "application/json", "{\"ok\":false}"); return; }
         int id = s_srv.hasArg("id") ? s_srv.arg("id").toInt() : -1;
         int sl = s_srv.hasArg("slot") ? s_srv.arg("slot").toInt() : -1;
         if (id < 0) { s_srv.send(400, "application/json", "{\"ok\":false}"); return; }
@@ -183,6 +184,7 @@ void begin() {
         s_srv.send(200, "application/json", "{\"ok\":true}");
     });
     s_srv.on("/api/perim/auto", HTTP_POST, [] {
+        if (!app::perimActive()) { s_srv.send(409, "application/json", "{\"ok\":false}"); return; }
         app::perimAutoLayout();
         s_srv.send(200, "application/json", "{\"ok\":true}");
     });

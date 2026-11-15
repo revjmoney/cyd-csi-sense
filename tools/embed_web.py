@@ -24,7 +24,7 @@ def embed(root):
 
 try:
     Import("env")  # noqa: F821  (PlatformIO)
-    if env.get("PIOENV") == "cyd":  # noqa: F821
+    if env.get("PIOENV") in ("cyd", "cyd-node"):  # noqa: F821
         embed(env.subst("$PROJECT_DIR"))  # noqa: F821
 except NameError:
     embed(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))))

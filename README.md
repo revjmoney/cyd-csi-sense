@@ -109,6 +109,8 @@ Ring a camp, a yard or a driveway with cheap battery ESP32s and watch the link l
 *SIMULATED: 8 nodes on a 15 m ring, the CYD base inside it, one walker crossing, one stranger's unit with another
 group key. Synthetic radio and CSI model: not measured data.*
 
+**Protocol compatibility:** wire protocol v3 floods election identities and join/control messages across the mesh. Upgrade every unit in a kit together; v2 firmware cannot join a v3 group.
+
 **How it works**
 
 - **Units:** the CYD (base) plus any number of plain ESP32s running the `helper` firmware in PERIMETER mode, or

@@ -1,4 +1,4 @@
-# cppcheck suppressions for CYD-CSI-SENSE (used by .github/workflows/static.yml).
+# cppcheck suppressions for CYD-CSI-SENSE (used by .github/workflows/checks.yml).
 # Only framework / generated headers are silenced. Project findings stay visible.
 missingIncludeSystem
 missingInclude:*/.platformio/*

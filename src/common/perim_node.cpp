@@ -23,6 +23,8 @@ static BeaconSink s_onBeacon;
 static OtherEspNow s_other;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;  // neighbour table + dedupe
 static NeighborTable s_nt;
+static Dedupe s_ddCtrl, s_ddElect;
+static uint16_t s_ctrlSeq = 0;
 static Dedupe s_dd;
 static PerimLink* s_links;  // heap, kMaxNbr
 static QueueHandle_t s_csiQ, s_relayQ, s_sumQ;
@@ -68,6 +70,11 @@ static void saveLocal() {
 static void sendCtrl(uint8_t cmd, uint16_t target, uint8_t nodeNum, uint32_t joinSeq, uint8_t disp) {
     PCtrl c = {};
     c.h = {kMagicP, kPVer, PT_CTRL, s_key.id, s_id};
+    portENTER_CRITICAL(&s_mux);
+    c.seq = ++s_ctrlSeq;
+    s_ddCtrl.seen(s_id, c.seq);
+    portEXIT_CRITICAL(&s_mux);
+    c.ttl = kTtl;
     c.cmd = cmd;
     c.nodeNum = nodeNum;
     c.target = target;
@@ -124,10 +131,50 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
         if (s_onBeacon) s_onBeacon(b, now);
         return;
     }
+    if (type == PT_ANNOUNCE) {
+        PAnnounce a;
+        memcpy(&a, data, sizeof(a));
+        if (a.h.src == s_id) return;
+        portENTER_CRITICAL(&s_mux);
+        bool dup = s_ddElect.seen(a.h.src, a.seq);
+        if (!dup) {
+            Announce an = {};
+            an.used = true;
+            an.id = a.h.src;
+            memcpy(an.mac, a.mac, 6);
+            an.nodeNum = a.nodeNum;
+            an.joinSeq = a.joinSeq;
+            an.flags = a.flags;
+            s_el.hear(an, now);
+        }
+        portEXIT_CRITICAL(&s_mux);
+        if (!dup && a.ttl > 1) {
+            Frame f;
+            a.ttl--;
+            sealFrame((uint8_t*)&a, sizeof(a), s_key);
+            f.len = sizeof(a);
+            memcpy(f.buf, &a, sizeof(a));
+            xQueueSend(s_relayQ, &f, 0);
+        }
+        return;
+    }
     if (type == PT_CTRL) {
         PCtrl c;
         memcpy(&c, data, sizeof(c));
         if (c.h.src == s_id) return;
+        portENTER_CRITICAL(&s_mux);
+        bool dup = s_ddCtrl.seen(c.h.src, c.seq);
+        portEXIT_CRITICAL(&s_mux);
+        if (dup) return;
+        if (c.ttl > 1) {
+            Frame f;
+            PCtrl relay = c;
+            relay.ttl--;
+            sealFrame((uint8_t*)&relay, sizeof(relay), s_key);
+            f.len = sizeof(relay);
+            memcpy(f.buf, &relay, sizeof(relay));
+            xQueueSend(s_relayQ, &f, 0);
+        }
         if (c.cmd == PC_ASSIGN && c.target == s_id) {
             portENTER_CRITICAL(&s_mux);
             s_el.applyAssign(c.nodeNum, c.joinSeq);
@@ -292,6 +339,18 @@ static void beaconTask(void*) {
         b.vbatMv = s_vbat;
         b.hz = hz;
         b.pad = 0;
+        if (b.seq % hz == 0) {
+            PAnnounce a = {};
+            a.h = {kMagicP, kPVer, PT_ANNOUNCE, s_key.id, s_id};
+            a.seq = b.seq;
+            a.ttl = kTtl;
+            esp_read_mac(a.mac, ESP_MAC_WIFI_STA);
+            a.nodeNum = b.nodeNum;
+            a.joinSeq = b.joinSeq;
+            a.flags = b.flags;
+            sealFrame((uint8_t*)&a, sizeof(a), s_key);
+            radioEspNowBroadcast(&a, sizeof(a));
+        }
         sealFrame((uint8_t*)&b, sizeof(b), s_key);
         if (radioEspNowBroadcast(&b, sizeof(b))) s_beaconsTx++;
     }

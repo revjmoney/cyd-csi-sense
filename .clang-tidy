@@ -1,4 +1,4 @@
-# CYD-CSI-SENSE static analysis profile (used by .github/workflows/static.yml).
+# CYD-CSI-SENSE static analysis profile (used by .github/workflows/checks.yml).
 # Runs on a clang-friendly copy of PlatformIO's compile_commands.json, see .github/scripts/clang_compiledb.py.
 Checks: >
   -*,

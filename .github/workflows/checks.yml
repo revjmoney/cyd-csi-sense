@@ -1,0 +1,54 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh test/host/run.sh
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [cyd-node, cyd, helper, node]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install platformio==6.1.19
+      - run: pio run -e ${{ matrix.environment }}
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install lizard==1.26.0 platformio==6.1.19
+      - run: sudo apt-get update && sudo apt-get install -y cppcheck clang-tidy
+      - name: Complexity gate
+        run: |
+          lizard --csv src > complexity.csv
+          python .github/scripts/lizard_gate.py complexity.csv .github/lizard-baseline.txt
+      - name: Static analysis report
+        run: |
+          cppcheck --enable=warning,style,performance,portability --suppressions-list=.cppcheck-suppressions --template='{file}:{line}:{column}: {severity}: {message} [{id}]' -Isrc/common -Iinclude src 2> cppcheck.txt
+          python .github/scripts/to_sarif.py cppcheck cppcheck.txt cppcheck.sarif
+      - name: Clang analysis report
+        run: |
+          pio run -e cyd -t compiledb
+          python .github/scripts/clang_compiledb.py compile_commands.json -o tidy/compile_commands.json
+          run-clang-tidy -p tidy 'src/.*' > clang-tidy.txt 2>&1 || echo 'Clang diagnostics captured in artifact'
+          python .github/scripts/to_sarif.py clang-tidy clang-tidy.txt clang-tidy.sarif
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit-reports
+          path: |
+            complexity.csv
+            cppcheck.txt
+            cppcheck.sarif
+            clang-tidy.txt
+            clang-tidy.sarif
