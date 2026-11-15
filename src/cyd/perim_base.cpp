@@ -10,6 +10,8 @@
 
 #include "app_config.h"
 #include "perim_node.h"
+#include "field_base.h"
+#include "out_gpio.h"
 
 using namespace csi;
 using namespace csi::perim;
@@ -66,6 +68,25 @@ static void saveLayout() {
     }
     pr.putBytes("pos", p, n * sizeof(SavedPos));
     pr.end();
+}
+
+static void saveTunes() {
+    Preferences pr;
+    pr.begin("perimtune", false);
+    pr.putUChar("ver", 1);
+    if (s_map) pr.putBytes("t", s_map->tunes, s_map->nTunes * sizeof(TuneRec));
+    pr.end();
+}
+
+static void loadTunes() {
+    Preferences pr;
+    if (!pr.begin("perimtune", true)) return;
+    TuneRec t[kMaxTunes];
+    size_t len = pr.getBytes("t", t, sizeof(t));
+    pr.end();
+    if (!s_map) return;
+    int n = (int)(len / sizeof(TuneRec));
+    for (int i = 0; i < n; i++) s_map->setTune(t[i].a, t[i].b, t[i].sens20 / 20.f, t[i].thr20 / 20.f, t[i].clearMs);
 }
 
 static void saveUi() {
@@ -192,6 +213,7 @@ static void onRole(bool master, uint8_t nodeNum, uint32_t joinSeq) {
         if (master) {
             xSemaphoreTake(s_mux, portMAX_DELAY);
             loadLayout();  // uses s_map
+            loadTunes();
             xSemaphoreGive(s_mux);
         }
     }
@@ -206,6 +228,21 @@ static void onRole(bool master, uint8_t nodeNum, uint32_t joinSeq) {
 }
 
 static void onIdent(uint8_t nodeNum, uint32_t joinSeq) { saveIdentity(nodeNum, joinSeq); }
+
+static void onHealth(const PHealth& h, uint32_t now) {
+    if (!s_master || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->health(h, now);
+    xSemaphoreGive(s_mux);
+}
+
+// Any CYD (master or follower): a new alert in the master's PT_STATE -> local buzzer/relay.
+static void onAlert(uint8_t kind, const PState& st) {
+    (void)st;
+    csi::field::outFire((csi::field::AlertKind)kind);
+}
+
+static void onOut(int pin, uint8_t kind, bool low, uint16_t mask) { fieldQueueOut(pin, kind, low, mask); }
 
 static void onDisp(bool on) {
     // only used if this CYD is a follower node; the UI reads nodeDisplayOn()
@@ -222,6 +259,14 @@ static void mapTask(void*) {
         s_map->touchNode(s_self, 0, 0, PF_BASE | PF_HAS_DISPLAY | (s_dispAll ? PF_DISP_ON : 0), now,
                          nodeNumber(), nodeJoinSeq());
         s_map->update(now);
+        if (s_map->learnDone) {
+            int n = s_map->learnedLinks;
+            s_map->learnDone = false;
+            saveTunes();
+            fieldOnLearnDone(n);
+        }
+        PState fst = {};
+        bool fsend = fieldOnMap(*s_map, now, fst);
         // Flood a compact layout so followers can show estimated distance / bearing.
         static uint16_t s_laySeq = 0;
         static uint32_t s_lastLay = 0;
@@ -253,6 +298,7 @@ static void mapTask(void*) {
         }
         xSemaphoreGive(s_mux);
         if (send && nr >= 1) nodeSendLayout(lh, rows, nr);
+        if (fsend) nodeSendState(fst);
     }
 }
 
@@ -265,6 +311,7 @@ void perimBegin() {
     s_map->reset(s_self);
     loadUi();
     loadLayout();
+    loadTunes();
     uint8_t num = 0;
     uint32_t js = 0;
     loadIdentity(num, js);
@@ -279,6 +326,13 @@ void perimBegin() {
     nc.joinSeq = js;
     nc.hasDisplay = true;
     nc.displayOn = s_dispAll;
+    nodeSetFieldHooks(onHealth, onAlert, onOut);
+    csi::field::outBegin(true);
+    {
+        csi::field::OutCfg oc = csi::field::outConfig();
+        nodeSetOutInfo(oc.pin, (uint8_t)oc.kind, oc.activeLow);
+    }
+    fieldBegin();
     nodeBegin(nc, onSummary, onBeacon, nullptr, onRole, onDisp, onIdent);
     s_group = nodeStats().group;
     xTaskCreatePinnedToCore(mapTask, "pmap", 4096, nullptr, 4, nullptr, 1);
@@ -443,5 +497,51 @@ void perimSetView(MapView v) {
 }
 MapView perimView() { return s_map ? s_map->view : VIEW_BOTH; }
 GridKind perimGridKind() { return s_map ? s_map->grid.kind : GRID_SQUARE; }
+
+void perimSetTune(uint16_t a, uint16_t b, float sens, float thr, int clearMs) {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->setTune(a, b, sens, thr, clearMs);
+    saveTunes();
+    xSemaphoreGive(s_mux);
+}
+void perimClearTunes() {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->clearTunes();
+    saveTunes();
+    xSemaphoreGive(s_mux);
+}
+void perimLearn(uint32_t durMs) {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->learnBegin(millis(), durMs);
+    xSemaphoreGive(s_mux);
+}
+void perimLearnCancel() {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    s_map->learnCancel();
+    xSemaphoreGive(s_mux);
+}
+void perimSetRange(float rssi0At1m, float pathN, bool calibrated) {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    RangeModel rm = s_map->range;
+    rm.d0M = 1.0f;
+    rm.rssi0 = rssi0At1m;
+    rm.pathN = pathN;
+    rm.calibrated = calibrated;
+    s_map->setRangeModel(rm);
+    s_map->layout();
+    saveLayout();
+    xSemaphoreGive(s_mux);
+}
+void perimWithMap(void (*fn)(PerimMap& m, void* ctx), void* ctx) {
+    if (!s_active || !s_mux) return;
+    xSemaphoreTake(s_mux, portMAX_DELAY);
+    fn(*s_map, ctx);
+    xSemaphoreGive(s_mux);
+}
 
 }  // namespace app

@@ -8,6 +8,7 @@
 
 #include "engine.h"
 #include "perim_base.h"
+#include "web_field.h"
 #include "web_index_gz.h"
 
 using namespace csi;
@@ -72,7 +73,9 @@ static void sendWave() {
 
 // PERIMETER map: nodes, links (score), contact estimate and trail, all in map units 0..1000
 static void sendPerim() {
-    static perim::PerimMap m;
+    static perim::PerimMap* mp = nullptr;  // heap: static DRAM is tight
+    if (!mp) mp = new perim::PerimMap;
+    perim::PerimMap& m = *mp;
     String o;
     char b[512];
     if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
@@ -227,6 +230,7 @@ void begin() {
         app::perimSetBearing(deg);
         s_srv.send(200, "application/json", "{\"ok\":true}");
     });
+    fieldRoutes(s_srv);
     s_srv.onNotFound([] { s_srv.send(404, "text/plain", "not found"); });
     s_srv.begin();
 }

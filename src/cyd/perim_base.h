@@ -48,4 +48,14 @@ void perimSetView(csi::perim::MapView v);
 csi::perim::MapView perimView();
 csi::perim::GridKind perimGridKind();
 
+// Per-link tuning (persisted, NVS "perimtune"). sens 0.25..4, thr 1..12, clearMs 0..30000.
+void perimSetTune(uint16_t a, uint16_t b, float sens, float thr, int clearMs);
+void perimClearTunes();
+void perimLearn(uint32_t durMs);          // "learn empty area": timed quiet window sets thresholds
+void perimLearnCancel();
+// Range model from the calibration wizard fit (estimate, persisted with the layout).
+void perimSetRange(float rssi0At1m, float pathN, bool calibrated);
+// Lock-free-ish peek for the field module: runs fn under the map mutex.
+void perimWithMap(void (*fn)(csi::perim::PerimMap& m, void* ctx), void* ctx);
+
 }  // namespace app

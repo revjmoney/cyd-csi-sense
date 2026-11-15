@@ -31,11 +31,36 @@ const char* alertWord(int i);  // may contain '\n'
 void seqFrame(bitbit::BitFb& out, bitbit::BitFb& scratchA, bitbit::BitFb& scratchB, uint32_t tMs);
 uint32_t seqPeriodMs();
 
+// ---- critters (field-test extras) ----
+// Other 1-bit troublemakers that walk into the same wire, same posts / string / timing as
+// the stick figure: a cat that bats the string, a raccoon that tumbles onto its back, and a
+// ninja who sneaks in, hops, and still snags it. Procedural line / circle drawing.
+enum Critter : uint8_t { CR_STICK = 0, CR_CAT = 1, CR_RACCOON = 2, CR_NINJA = 3, CR_COUNT = 4 };
+const char* critterName(Critter c);
+void critterScene(bitbit::BitFb& f, Critter c, uint32_t sceneMs);  // like animScene (>= animSceneMs() = snap)
+// k-th pick of a run seeded with seed; never the same critter twice in a row.
+Critter critterPick(uint32_t seed, uint32_t k);
+// Random-critter sequence: critter A, half the alert words, critter B, the other half,
+// snap; every loop picks new critters. seed 0 starts with the stick figure.
+void seqFrameMix(bitbit::BitFb& out, bitbit::BitFb& scratchA, bitbit::BitFb& scratchB, uint32_t tMs, uint32_t seed);
+uint32_t seqMixPeriodMs();
+// Calm idle (disarmed): a sleeping critter with drifting "z"s, the wire slack and still.
+void calmScene(bitbit::BitFb& f, uint32_t tMs, uint32_t seed);
+
 // Stable header drawn on top of a frame (after transitions so it doesn't squash).
 void chrome(bitbit::BitFb& f, uint8_t nodeNum);
 
 // A word card (used by tests and the sequence). text may contain '\n'.
 void wordCard(bitbit::BitFb& f, const char* text);
 
+}  // namespace trip
+}  // namespace csi
+
+namespace csi {
+namespace trip {
+// 1-bit boot splash: JMSCNC wordmark cut in by a sweeping tool, a spinning stock, the
+// tagline typed out, then the signal trace. Holds the last frame after kBootSplashMs.
+constexpr uint32_t kBootSplashMs = 2400;
+void bootSplash(bitbit::BitFb& f, uint32_t tMs, const char* version);
 }  // namespace trip
 }  // namespace csi

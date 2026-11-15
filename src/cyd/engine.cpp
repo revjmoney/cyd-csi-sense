@@ -12,6 +12,8 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "field_base.h"
+#include "out_gpio.h"
 #include "perim_base.h"
 #include "perim_node.h"
 
@@ -453,6 +455,7 @@ static void radioUp() {
         s_joined = WiFi.status() == WL_CONNECTED;
     }
     if (s_joined) {
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // wall clock for event timestamps (UTC; tz from the dashboard)
         S.channel = WiFi.channel();
         if (macIsZero(S.apBssid)) memcpy(S.apBssid, WiFi.BSSID(), 6);
         if (S.mode == MODE_HOTSPOT) radioPingStart((uint32_t)WiFi.gatewayIP(), S.pingHz < 50 ? 50 : S.pingHz);
@@ -480,15 +483,26 @@ static void radioUp() {
 }
 
 // PERIMETER: the base runs the perimeter node + map; this task feeds the shared Snapshot
+struct PerimSnapCtx {
+    perim::ContactEst c;
+    int nodes, links;
+};
+static void perimSnapPeek(perim::PerimMap& m, void* ctx) {
+    PerimSnapCtx* p = (PerimSnapCtx*)ctx;
+    p->c = m.contact;
+    p->nodes = m.nodeCount();
+    p->links = m.linkCount();
+}
+
 static void perimSnapTask(void*) {
-    static perim::PerimMap m;  // ~3 KB, keep it off the stack
     TickType_t last = xTaskGetTickCount();
     uint32_t lastP = 0;
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(200));
         uint32_t now = millis();
-        perimCopy(m);
-        const perim::ContactEst& c = m.contact;
+        PerimSnapCtx px = {};
+        perimWithMap(perimSnapPeek, &px);  // no 12 KB copy, just the contact + counts
+        const perim::ContactEst& c = px.c;
         Snapshot sn = {};
         uint32_t calMs = perim::PerimLink::kWarmMs + perim::PerimLink::kCalMs;
         sn.calibPct = now < calMs + 3000 ? (int)(now * 100 / (calMs + 3000)) : 100;
@@ -504,7 +518,7 @@ static void perimSnapTask(void*) {
         sn.mode = S.mode;
         sn.channel = radioChannel();
         sn.softAp = s_softAp;
-        sn.helperSeen = m.nodeCount() > 1;
+        sn.helperSeen = px.nodes > 1;
         sn.csiSeen = radioCsiSeen();
         sn.csiDropped = radioCsiDropped();
         sn.uptimeS = now / 1000;
@@ -517,7 +531,7 @@ static void perimSnapTask(void*) {
         if (S.csvMode && now - lastP >= 1000) {
             lastP = now;
             Serial.printf("P,%u,%d,%.0f,%.0f,%d,%.2f,%d,%d,%d\n", (unsigned)now, c.active, c.x, c.y, c.trend, c.strength,
-                          c.nLinks, m.nodeCount(), m.linkCount());
+                          c.nLinks, px.nodes, px.links);
         }
     }
 }
@@ -596,6 +610,61 @@ bool engineHasIp(char* out, int n) {
 
 int engineScanAps(ApSeen* out, int max) { return radioBeaconScan(out, max); }
 
+// field-test serial commands (same actions as the FIELD tab and /api/*); true when handled
+static bool fieldSerial(const char* line) {
+    using namespace csi::field;
+    unsigned a, b, id;
+    float f1, f2;
+    int i1, pin;
+    char kind[12], low[8];
+    if (!strcmp(line, "arm")) fieldArm(ARM_ARMED);
+    else if (!strcmp(line, "disarm")) fieldArm(ARM_DISARMED);
+    else if (!strcmp(line, "quiet")) fieldArm(ARM_QUIET);
+    else if (!strcmp(line, "walk on") || !strcmp(line, "walk")) fieldWalk(true);
+    else if (!strcmp(line, "walk off")) fieldWalk(false);
+    else if (!strcmp(line, "testmode on")) fieldTest(true);
+    else if (!strcmp(line, "testmode off")) fieldTest(false);
+    else if (!strcmp(line, "invert on")) fieldInvert(true);
+    else if (!strcmp(line, "invert off")) fieldInvert(false);
+    else if (!strcmp(line, "learn stop")) perimLearnCancel();
+    else if (sscanf(line, "learn %d", &i1) == 1 && i1 >= 5 && i1 <= 300) perimLearn((uint32_t)i1 * 1000u);
+    else if (!strcmp(line, "learn")) perimLearn(30000);
+    else if (!strcmp(line, "tunes reset")) perimClearTunes();
+    else if (sscanf(line, "tune %x %x %f %f %d", &a, &b, &f1, &f2, &i1) == 5) perimSetTune((uint16_t)a, (uint16_t)b, f1, f2, i1);
+    else if (sscanf(line, "outnode %x %d %11s %7s", &id, &pin, kind, low) >= 2) {
+        if (pin < 0) kind[0] = 0;
+        OutKind k = pin < 0 ? OUT_OFF : outKindFromName(kind);
+        perim::nodeSendOut((uint16_t)id, pin, k, !strcmp(low, "low"), defaultMask(k));
+    } else if (sscanf(line, "out %d %11s %7s", &pin, kind, low) >= 1) {
+        OutKind k = pin < 0 ? OUT_OFF : outKindFromName(kind);
+        const char* why = outPinProblem(pin, true);
+        if (why) Serial.printf("# out: GPIO %d rejected (%s)\n", pin, why);
+        else fieldQueueOut(pin, k, !strcmp(low, "low"), defaultMask(k));
+    } else if (!strncmp(line, "chirp", 5)) {
+        const char* k = line[5] == ' ' ? line + 6 : "test";
+        AlertKind ak = alertFromName(k);
+        if (ak != AK_NONE) fieldChirp(ak);
+    } else if (!strcmp(line, "events clear")) fieldClearLog();
+    else if (!strcmp(line, "events")) {
+        static Event* ev = nullptr;
+        if (!ev) ev = new Event[kLogMax];
+        int n = fieldEvents(ev, kLogMax);
+        char row[160];
+        csvHeader(row, sizeof(row));
+        Serial.print(row);
+        for (int i = n - 1; i >= 0; i--) { csvRow(row, sizeof(row), ev[i], fieldTz()); Serial.print(row); }
+    } else if (!strcmp(line, "wiz start")) fieldWizStart();
+    else if (!strcmp(line, "wiz next")) fieldWizNext();
+    else if (!strcmp(line, "wiz back")) fieldWizBack();
+    else if (!strcmp(line, "wiz skip")) fieldWizSkip();
+    else if (!strcmp(line, "wiz stop")) fieldWizStop();
+    else if (sscanf(line, "wiz cal %f", &f1) == 1) { if (!fieldWizCal(f1)) Serial.println("# wiz cal: needs the AT B step and 0.1..200 m"); }
+    else if (sscanf(line, "time %u %d", &a, &i1) == 2) fieldSyncTime(a, i1);
+    else return false;
+    (void)f2;
+    return true;
+}
+
 // serial commands for offline work (label rows, change CSV mode)
 void engineSerialCommand(const char* line) {
     int v;
@@ -649,12 +718,17 @@ void engineSerialCommand(const char* line) {
         else if (sscanf(line, "gridn %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_SQUARE, (uint8_t)n, 0, 0);
         else if (sscanf(line, "wedges %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_PIE, 0, (uint8_t)n, 0);
         else if (sscanf(line, "rings %d", &n) == 1 && n >= 1) perimSetGrid(perimGridKind() == perim::GRID_PIE ? perim::GRID_PIE : perim::GRID_PIE, 0, 0, (uint8_t)n);
+        else if (fieldSerial(line)) {}
         else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | "
                             "shape auto|line|triangle|square|pentagon|hexagon|heptagon|octagon|circle | circlen N | "
                             "slot <idhex> N | unslot <idhex> | slotmac aa:bb:cc:dd:ee:ff N | auto | "
                             "units m|ft | bearing <deg> | orient <deg> | cal <m> <rssi> | tape <a> <b> <m> | "
                             "grid square|pie | gridn N | wedges N | rings N | view links|grid|both | "
-                            "theme color|retro | display all on|off | display <idhex> 0|1 | factory");
+                            "theme color|retro | display all on|off | display <idhex> 0|1 | factory | "
+                            "arm | disarm | quiet | walk on|off | testmode on|off | invert on|off | learn <s> | learn stop | "
+                            "tune <a> <b> <sens> <thr> <clearms> | tunes reset | out <pin|-1> <buzzer|piezo|relay> [low] | "
+                            "outnode <idhex> <pin|-1> <kind> [low] | chirp <kind> | events | events clear | "
+                            "wiz start|next|back|skip|stop | wiz cal <m> | time <epoch> <tzmin>");
     }
 }
 

@@ -84,5 +84,23 @@ float nodeOrient();
 void nodeSetUnits(Units u);      // local display units, persisted
 Units nodeUnits();
 
+// ---- field-test features ----
+// Master state (PT_STATE) as last heard; the master caches its own copy when it sends.
+struct StateCache {
+    bool valid = false;
+    uint32_t rxMs = 0;
+    PState s = {};
+};
+bool nodeCopyState(StateCache& out);           // false when never heard
+bool nodeStateFresh(uint32_t nowMs, uint32_t maxAgeMs = 6000);
+void nodeSendState(const PState& s);           // master: seal + flood; header filled here
+using HealthSink = void (*)(const PHealth& h, uint32_t nowMs);   // master: node health (sink task)
+using AlertSink = void (*)(uint8_t alertKind, const PState& s);  // any node: new alert (WiFi task, keep short)
+using OutSink = void (*)(int pin, uint8_t kind, bool activeLow, uint16_t mask);  // PC_OUT for us (WiFi task)
+void nodeSetFieldHooks(HealthSink onHealth, AlertSink onAlert, OutSink onOut);
+void nodeSetOutInfo(int pin, uint8_t kind, bool activeLow);      // reported in PT_HEALTH
+void nodeSendOut(uint16_t target, int pin, uint8_t kind, bool activeLow, uint16_t mask);
+int nodeBestRssi();                             // strongest neighbour RSSI, 0 = none
+
 }  // namespace perim
 }  // namespace csi

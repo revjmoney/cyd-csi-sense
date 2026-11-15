@@ -36,5 +36,12 @@ void retroScanlineCrawl(csi::bitbit::BitFb& f, uint32_t nowMs);
 
 // Draw one frame of the tripwire stick-figure / alert-word sequence into retroFb().
 void retroTripSeq(uint32_t tMs);
+// Same, with a random critter (stick figure / cat / raccoon / ninja) per half-cycle.
+void retroTripSeqMix(uint32_t tMs, uint32_t seed);
+// Sunlight-friendly inverted 1-bit palette (black pixels on white) for every retro blit.
+void retroSetInvert(bool inv);
+// 1-bit animated boot splash (JMSCNC wordmark + tagline). Frees its sprite afterwards
+// when nothing else had started the 1-bit renderer.
+void retroBootSplash(uint32_t durMs);
 
 }  // namespace ui

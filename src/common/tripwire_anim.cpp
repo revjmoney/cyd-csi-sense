@@ -525,3 +525,417 @@ void seqFrame(BitFb& out, BitFb& scratchA, BitFb& scratchB, uint32_t tMs) {
 
 }  // namespace trip
 }  // namespace csi
+
+// ======================================================================================
+// Critters: cat, raccoon, ninja (field-test extras). Same posts, string and 3 s timeline.
+// ======================================================================================
+namespace csi {
+namespace trip {
+
+const char* critterName(Critter c) {
+    switch (c) {
+        case CR_CAT: return "cat";
+        case CR_RACCOON: return "raccoon";
+        case CR_NINJA: return "ninja";
+        default: return "stick";
+    }
+}
+
+Critter critterPick(uint32_t seed, uint32_t k) {
+    if (seed == 0 && k == 0) return CR_STICK;
+    uint32_t prev = (k == 0) ? 0xff : (uint32_t)critterPick(seed, k - 1);
+    uint32_t c = mix(seed * 2654435761u + k * 40503u + 7u) % CR_COUNT;
+    if (c == prev) c = (c + 1 + mix(seed ^ (k * 977u)) % (CR_COUNT - 1)) % CR_COUNT;
+    return (Critter)c;
+}
+
+static void fillEllipse(BitFb& f, float cx, float cy, float rx, float ry, bool on = true) {
+    int y0 = (int)floorf(cy - ry), y1 = (int)ceilf(cy + ry);
+    for (int y = y0; y <= y1; y++) {
+        float dy = (y - cy) / ry;
+        if (dy * dy > 1.f) continue;
+        float w = rx * sqrtf(1.f - dy * dy);
+        fbHLine(f, (int)lroundf(cx - w), (int)lroundf(cx + w), y, on);
+    }
+}
+
+static void bang(BitFb& f, int x, int y, uint32_t t) {  // "!" pop above a head
+    if ((t / 160) & 1) return;
+    fbVLine(f, x, y - 8, y - 3);
+    fbVLine(f, x + 1, y - 8, y - 3);
+    fbSet(f, x, y - 1);
+    fbSet(f, x + 1, y - 1);
+}
+
+// ---- cat ----
+// Approaches on four legs, chest meets the wire, sits and bats it with a front paw.
+static void catScene(BitFb& f, uint32_t t, float& cx, float& cy, float& vib) {
+    float hx;  // body centre x
+    const float by = (float)kGround - 11.f;  // body centre y
+    float paw = 0;  // 0..1 raised front paw
+    bool sit = false;
+    if (t <= kContactMs) hx = (float)kStartX + ((float)kHitX - 4.f - (float)kStartX) * t / (float)kContactMs;
+    else { hx = (float)kHitX - 4.f; sit = t > kContactMs + 250; }
+    uint32_t after = t > kContactMs ? t - kContactMs : 0;
+    if (sit) paw = 0.5f + 0.5f * sinf((float)after * 0.018f);
+    float gait = (float)t * 0.022f;
+    // tail (sways while walking, puffed / upright once it has hit the wire)
+    float sway = sinf((float)t * 0.006f) * 3.f;
+    float tbx = hx - 8.f, tby = by - 1.f;
+    float tex = tbx - 6.f + sway, tey = tby - (sit ? 13.f : 9.f);
+    lineF(f, tbx, tby, tbx - 4.f, tby - 4.f);
+    lineF(f, tbx - 4.f, tby - 4.f, tex, tey);
+    if (sit) { lineF(f, tbx - 3.f, tby - 4.f, tex + 1.f, tey); lineF(f, tbx - 5.f, tby - 4.f, tex - 1.f, tey); }
+    // body (sitting: haunch lower at the back)
+    if (sit) { fillEllipse(f, hx - 3.f, by + 1.f, 6.f, 4.5f); fillEllipse(f, hx + 3.f, by - 2.f, 4.f, 4.f); }
+    else fillEllipse(f, hx, by, 8.f, 3.5f);
+    // head + ears + eye
+    float hdx = hx + (sit ? 6.f : 9.f), hdy = by - (sit ? 8.f : 4.f);
+    fillEllipse(f, hdx, hdy, 3.5f, 3.f);
+    fbSet(f, (int)hdx - 2, (int)hdy - 4); fbSet(f, (int)hdx - 2, (int)hdy - 5); fbSet(f, (int)hdx - 1, (int)hdy - 4);
+    fbSet(f, (int)hdx + 2, (int)hdy - 4); fbSet(f, (int)hdx + 2, (int)hdy - 5); fbSet(f, (int)hdx + 1, (int)hdy - 4);
+    fbSet(f, (int)hdx + 1, (int)hdy - 1, false);  // eye
+    fbHLine(f, (int)hdx + 3, (int)hdx + 6, (int)hdy + 1);  // whisker
+    // legs
+    int gy = kGround - 1;
+    if (!sit) {
+        for (int k = 0; k < 4; k++) {
+            float lx = hx + (k < 2 ? 5.f : -5.f) + (k & 1 ? 1.5f : -1.5f);
+            float ph = gait + (k == 0 || k == 3 ? 0.f : 3.14159f);
+            float fx = lx + sinf(ph) * 3.f, fy = (float)gy - fmaxf(0.f, cosf(ph)) * 2.f;
+            lineF(f, lx, by + 2.f, fx, fy);
+        }
+    } else {
+        lineF(f, hx - 5.f, by + 4.f, hx - 4.f, (float)gy);
+        lineF(f, hx + 1.f, by + 2.f, hx + 2.f, (float)gy);
+        // batting paw: shoulder -> paw tip up near the wire
+        float px = hx + 9.f, py = (float)kStringY + 1.f - paw * 7.f;
+        lineF(f, hx + 4.f, by - 1.f, px, py);
+        fbFill(f, (int)px, (int)py - 1, 2, 2, true);
+        bang(f, (int)hdx, (int)hdy - 6, after);
+    }
+    // wire contact: chest on approach, then the paw drags it
+    if (t <= kContactMs) { cx = (float)((kPostL + kPostR) / 2); cy = (float)kStringY; vib = 0; }
+    else if (!sit) { cx = hx + 8.f; cy = (float)kStringY + 2.f; vib = 1.5f * sinf((float)after * 0.25f); }
+    else { cx = hx + 9.f; cy = (float)kStringY + 1.f + (1.f - paw) * 3.f; vib = 2.0f * sinf((float)after * 0.3f); }
+}
+
+// ---- raccoon ----
+// Waddles in, belly catches the wire, rolls over onto its back, feet kicking, dizzy stars.
+static void raccoonScene(BitFb& f, uint32_t t, float& cx, float& cy, float& vib) {
+    uint32_t after = t > kContactMs ? t - kContactMs : 0;
+    float hx = t <= kContactMs ? (float)kStartX + ((float)kHitX - 2.f - (float)kStartX) * t / (float)kContactMs
+                               : (float)kHitX - 2.f + fminf(6.f, (float)after * 0.01f);
+    float bob = t <= kContactMs ? fabsf(sinf((float)t * 0.012f)) * 1.5f : 0.f;
+    float by = (float)kGround - 10.f - bob;
+    float roll = after < 500 ? (float)after / 500.f : 1.f;  // 0 upright .. 1 on its back
+    if (t <= kContactMs) roll = 0;
+    int gy = kGround - 1;
+    // striped tail (behind)
+    float tx0 = hx - 10.f, ty0 = by + (roll > 0.5f ? 1.f : 0.f);
+    for (int k = 0; k < 4; k++) {
+        float x = tx0 - k * 3.f, y = ty0 - k * 1.5f + sinf((float)t * 0.01f + k) * (roll > 0.5f ? 1.5f : 0.6f);
+        if (k & 1) fillEllipse(f, x, y, 2.f, 2.f);
+        else fbCircle(f, (int)x, (int)y, 2, false);
+    }
+    if (roll < 0.5f) {
+        fillEllipse(f, hx, by, 9.f, 5.f);  // round body
+        // head with mask
+        float hdx = hx + 10.f, hdy = by - 3.f;
+        fillEllipse(f, hdx, hdy, 4.f, 3.5f);
+        fbSet(f, (int)hdx - 3, (int)hdy - 4); fbSet(f, (int)hdx + 2, (int)hdy - 4);  // ears
+        fbHLine(f, (int)hdx - 3, (int)hdx + 3, (int)hdy - 1, false);  // mask band (cleared)
+        fbSet(f, (int)hdx - 2, (int)hdy - 1, true); fbSet(f, (int)hdx + 2, (int)hdy - 1, true);  // eyes in the mask
+        fbSet(f, (int)hdx + 5, (int)hdy + 1);  // nose
+        float ph = (float)t * 0.02f;
+        for (int k = 0; k < 4; k++) {
+            float lx = hx + (k < 2 ? 5.f : -5.f);
+            float fx = lx + sinf(ph + k * 1.6f) * 2.f;
+            lineF(f, lx, by + 4.f, fx, (float)gy);
+        }
+    } else {
+        // on its back: belly up, legs kicking up, head on the ground
+        float bby = (float)kGround - 6.f;
+        fillEllipse(f, hx, bby, 9.f, 4.f);
+        fillEllipse(f, hx + 1.f, bby - 1.f, 5.f, 2.f, false);  // pale belly
+        float hdx = hx + 11.f, hdy = (float)kGround - 4.f;
+        fillEllipse(f, hdx, hdy, 3.5f, 3.f);
+        fbHLine(f, (int)hdx - 3, (int)hdx + 3, (int)hdy, false);
+        for (int k = 0; k < 4; k++) {
+            float lx = hx + (k < 2 ? 5.f : -5.f);
+            float kick = sinf((float)after * 0.03f + k * 1.3f) * 2.5f;
+            lineF(f, lx, bby - 3.f, lx + kick, bby - 9.f);
+        }
+        // dizzy stars orbiting the head
+        for (int k = 0; k < 3; k++) {
+            float a = (float)after * 0.008f + k * 2.094f;
+            int sx = (int)(hdx + cosf(a) * 7.f), sy = (int)(hdy - 7.f + sinf(a) * 2.f);
+            fbSet(f, sx, sy); fbSet(f, sx - 1, sy); fbSet(f, sx + 1, sy); fbSet(f, sx, sy - 1); fbSet(f, sx, sy + 1);
+        }
+    }
+    if (t <= kContactMs) { cx = (float)((kPostL + kPostR) / 2); cy = (float)kStringY; vib = 0; }
+    else { cx = hx + 6.f; cy = (float)kStringY + 2.f + roll * 6.f; vib = 2.2f * (1.f - roll * 0.5f) * sinf((float)after * 0.22f); }
+}
+
+// ---- ninja ----
+// Crouched sneak, a hop, the rear foot still snags the wire: stumble keys, hood, headband.
+static void ninjaScene(BitFb& f, uint32_t t, float& cx, float& cy, float& vib) {
+    Pose pose;
+    FigPts pts;
+    uint32_t after = t > kContactMs ? t - kContactMs : 0;
+    if (t <= kContactMs) {
+        float u = (float)t / (float)kContactMs;
+        float hx = (float)kStartX + ((float)kHitX - (float)kStartX) * u;
+        Key key = walkKey((int)(t * 256 / 700));  // slower, sneaky
+        key.lean = (int16_t)(key.lean + 18);
+        key.hipYoff = (int16_t)(key.hipYoff + 4);
+        key.lArm = 70; key.lFore = 100; key.rArm = -30; key.rFore = 20;  // sneaking arms
+        // the hop: 1000..1400 ms, hips rise over the wire
+        if (t > 1000) {
+            float h = sinf((float)(t - 1000) / 400.f * 3.14159f) * 9.f;
+            key.hipYoff = (int16_t)(key.hipYoff - (int)h);
+            key.rThigh = -30; key.rShin = 40;  // rear leg trailing
+        }
+        pose = poseFromKey(key, hx);
+        figurePts(pose, pts);
+        cx = (float)((kPostL + kPostR) / 2);
+        cy = (float)kStringY;
+        vib = 0;
+    } else {
+        uint32_t a = after > kCatchMs + kStumbleMs + kHoldMs ? kCatchMs + kStumbleMs + kHoldMs : after;
+        Key key = hitKey(a);
+        pose = poseFromKey(key, (float)kHitX + fminf(10.f, (float)a * 0.014f));
+        if (a > kCatchMs) pose.hx += sinf((float)a * 0.09f) * 1.2f;
+        figurePts(pose, pts);
+        cx = pts.rShinMX;
+        cy = fmaxf((float)kStringY + 2.f, pts.rShinMY);
+        vib = 2.4f * sinf((float)a * 0.22f);
+    }
+    // body
+    lineF(f, pts.hipX, pts.hipY, pts.neckX, pts.neckY);
+    lineF(f, pts.neckX, pts.neckY, pts.lElbX, pts.lElbY);
+    lineF(f, pts.lElbX, pts.lElbY, pts.lHndX, pts.lHndY);
+    lineF(f, pts.neckX, pts.neckY, pts.rElbX, pts.rElbY);
+    lineF(f, pts.rElbX, pts.rElbY, pts.rHndX, pts.rHndY);
+    lineF(f, pts.hipX, pts.hipY, pts.lKneeX, pts.lKneeY);
+    lineF(f, pts.lKneeX, pts.lKneeY, pts.lAnkX, pts.lAnkY);
+    lineF(f, pts.hipX, pts.hipY, pts.rKneeX, pts.rKneeY);
+    lineF(f, pts.rKneeX, pts.rKneeY, pts.rAnkX, pts.rAnkY);
+    // hood (filled head) with a cleared eye slit, headband tails flutter behind
+    int hx = (int)lroundf(pts.headX), hy = (int)lroundf(pts.headY);
+    fbCircle(f, hx, hy, 5, true);
+    fbHLine(f, hx - 1, hx + 4, hy - 1, false);
+    float fl = sinf((float)t * 0.03f) * 2.f;
+    lineF(f, (float)hx - 5.f, (float)hy - 2.f, (float)hx - 12.f, (float)hy - 4.f + fl);
+    lineF(f, (float)hx - 5.f, (float)hy - 1.f, (float)hx - 11.f, (float)hy + 1.f - fl);
+    // a tiny sword on the back
+    lineF(f, pts.neckX - 4.f, pts.neckY - 4.f, pts.hipX + 3.f, pts.hipY + 1.f);
+    if (after > kCatchMs) {
+        // "?!"
+        if (!((after / 200) & 1)) {
+            fbText(f, hx + 6, hy - 14, "?!", 1, true);
+        }
+    }
+}
+
+void critterScene(BitFb& f, Critter c, uint32_t sceneMs) {
+    if (c == CR_STICK) { animScene(f, sceneMs); return; }
+    float cx = 0, cy = 0, vib = 0;
+    uint32_t t = sceneMs < kAnimMs ? sceneMs : kAnimMs - 1;
+    // render the critter into f, remember the wire point
+    drawPosts(f);
+    if (sceneMs < kAnimMs) {
+        // draw the critter first, then the string on top so the bow reads clearly
+        if (c == CR_CAT) catScene(f, t, cx, cy, vib);
+        else if (c == CR_RACCOON) raccoonScene(f, t, cx, cy, vib);
+        else ninjaScene(f, t, cx, cy, vib);
+        drawString(f, kPostL, kStringY, cx, cy, kPostR, kStringY, vib);
+    } else {
+        // snap: the critter has left; seed the spring from its last wire point
+        BitFb scratch;  // null buffer: draws are clipped away, only the wire point is kept
+        if (c == CR_CAT) catScene(scratch, kAnimMs - 1, cx, cy, vib);
+        else if (c == CR_RACCOON) raccoonScene(scratch, kAnimMs - 1, cx, cy, vib);
+        else ninjaScene(scratch, kAnimMs - 1, cx, cy, vib);
+        drawSnapString(f, sceneMs - kAnimMs, cx, cy);
+    }
+}
+
+// ---- mixed sequence: critter A, words 0..5, critter B, words 6..N-1, snap ----
+static constexpr int kSplitWord = 6;
+uint32_t seqMixPeriodMs() {
+    return 2 * kAnimMs + 2 * kFigToWord + 2 * kWordHold +
+           (uint32_t)(kNAlert - 2) * (kWordOut + kWordIn + kWordHold) + kWordToSnap + kWordToSnap + kSnapMs;
+}
+
+enum MixKind : int { MX_ANIM = 0, MX_WORD = 1, MX_BLANK = 2, MX_SNAP = 3, MX_TRANS = 4 };
+struct MSeg { int kind; int a, b; int ca, cb; BitTrans tr; uint32_t dur; };  // a/b: word index or -1 blank, -2 anim, -3 snap
+
+static void mixDraw(BitFb& f, int what, int crit, uint32_t local) {
+    fbClear(f, false);
+    if (what == -2) critterScene(f, (Critter)crit, local < kAnimMs ? local : kAnimMs - 1);
+    else if (what == -3) critterScene(f, (Critter)crit, kAnimMs + local);
+    else if (what >= 0) wordCard(f, kAlerts[what]);
+}
+
+void seqFrameMix(BitFb& out, BitFb& sa, BitFb& sb, uint32_t tMs, uint32_t seed) {
+    uint32_t period = seqMixPeriodMs();
+    uint32_t loop = period ? tMs / period : 0;
+    uint32_t t = period ? tMs % period : 0;
+    int c0 = (int)critterPick(seed, loop * 2), c1 = (int)critterPick(seed, loop * 2 + 1);
+    MSeg s[8 + 3 * kNAlert];
+    int n = 0;
+    int e = (int)(mix(seed + loop) % BT_COUNT);
+    auto tr = [&]() { BitTrans r = (BitTrans)(e % BT_COUNT); e += 1 + (int)(mix(seed ^ (uint32_t)e) % 2); return r; };
+    auto push = [&](int kind, int a, int b, int ca, int cb, BitTrans trn, uint32_t dur) { s[n++] = {kind, a, b, ca, cb, trn, dur}; };
+    push(MX_ANIM, -2, 0, c0, c0, BT_CRT, kAnimMs);
+    push(MX_TRANS, -2, 0, c0, c0, tr(), kFigToWord);
+    push(MX_WORD, 0, 0, c0, c0, BT_CRT, kWordHold);
+    for (int i = 1; i < kNAlert; i++) {
+        if (i == kSplitWord) {  // second critter between the halves
+            push(MX_TRANS, i - 1, -2, c0, c1, tr(), kWordToSnap);
+            push(MX_ANIM, -2, 0, c1, c1, BT_CRT, kAnimMs);
+            push(MX_TRANS, -2, i, c1, c1, tr(), kFigToWord);
+            push(MX_WORD, i, 0, c1, c1, BT_CRT, kWordHold);
+            continue;
+        }
+        push(MX_TRANS, i - 1, -1, c1, c1, tr(), kWordOut);
+        push(MX_TRANS, -1, i, c1, c1, tr(), kWordIn);
+        push(MX_WORD, i, 0, c1, c1, BT_CRT, kWordHold);
+    }
+    push(MX_TRANS, kNAlert - 1, -3, c1, c1, tr(), kWordToSnap);
+    push(MX_SNAP, -3, 0, c1, c1, BT_CRT, kSnapMs);
+    uint32_t acc = 0;
+    for (int i = 0; i < n; i++) {
+        if (t < acc + s[i].dur) {
+            uint32_t local = t - acc;
+            if (s[i].kind == MX_ANIM) mixDraw(out, -2, s[i].ca, local);
+            else if (s[i].kind == MX_SNAP) mixDraw(out, -3, s[i].ca, local);
+            else if (s[i].kind == MX_WORD) mixDraw(out, s[i].a, s[i].ca, 0);
+            else {
+                mixDraw(sa, s[i].a, s[i].ca, s[i].a == -2 ? kAnimMs - 1 : 0);
+                mixDraw(sb, s[i].b, s[i].cb, 0);
+                fbTransDur(out, sa, sb, s[i].tr, local, s[i].dur);
+            }
+            return;
+        }
+        acc += s[i].dur;
+    }
+    mixDraw(out, -3, c1, kSnapMs - 1);
+}
+
+// ---- calm idle: sleeping critter, slack wire, drifting z's ----
+void calmScene(BitFb& f, uint32_t tMs, uint32_t seed) {
+    drawPosts(f);
+    // the wire hangs slack and still
+    drawString(f, kPostL, kStringY, (float)((kPostL + kPostR) / 2), (float)kStringY + 4.f, kPostR, kStringY, 0.f);
+    Critter c = (Critter)(seed % CR_COUNT);
+    float breathe = sinf((float)tMs * 0.0025f);
+    int x = 22, gy = kGround;
+    if (c == CR_CAT || c == CR_STICK) {
+        // curled cat
+        fillEllipse(f, (float)x, (float)gy - 4.f + breathe * 0.4f, 9.f, 4.f + breathe * 0.4f);
+        fillEllipse(f, (float)x + 8.f, (float)gy - 5.f, 3.5f, 3.f);
+        fbSet(f, x + 6, gy - 9); fbSet(f, x + 9, gy - 9);
+        fbHLine(f, x + 7, x + 9, gy - 5, false);  // closed eye
+        lineF(f, (float)x - 9.f, (float)gy - 2.f, (float)x + 4.f, (float)gy - 1.f);  // tail wrapped
+    } else if (c == CR_RACCOON) {
+        fillEllipse(f, (float)x, (float)gy - 5.f + breathe * 0.4f, 9.f, 5.f);
+        fillEllipse(f, (float)x + 9.f, (float)gy - 4.f, 4.f, 3.5f);
+        fbHLine(f, x + 6, x + 12, gy - 5, false);
+        for (int k = 0; k < 3; k++) fbCircle(f, x - 11 - k * 3, gy - 3, 1 + (k & 1), (k & 1) != 0);
+    } else {
+        // ninja asleep sitting against the left post
+        fbCircle(f, kPostL - 8, gy - 22, 5, true);
+        fbHLine(f, kPostL - 9, kPostL - 5, gy - 23, false);
+        lineF(f, (float)kPostL - 8.f, (float)gy - 17.f, (float)kPostL - 8.f, (float)gy - 6.f);
+        lineF(f, (float)kPostL - 8.f, (float)gy - 6.f, (float)kPostL + 2.f, (float)gy - 5.f);
+        lineF(f, (float)kPostL + 2.f, (float)gy - 5.f, (float)kPostL + 3.f, (float)gy);
+        x = kPostL - 8;
+        gy -= 16;
+    }
+    // drifting z's
+    for (int k = 0; k < 3; k++) {
+        uint32_t ph = (tMs + (uint32_t)k * 900u) % 2700u;
+        int zx = x + 8 + (int)(ph / 120), zy = gy - 12 - (int)(ph / 90);
+        if (zy < 14) continue;
+        int sz = 2 + k;
+        fbHLine(f, zx, zx + sz, zy);
+        fbLine(f, zx + sz, zy, zx, zy + sz);
+        fbHLine(f, zx, zx + sz, zy + sz);
+    }
+}
+
+}  // namespace trip
+}  // namespace csi
+
+// ---------------- boot splash ----------------
+namespace csi {
+namespace trip {
+
+void bootSplash(BitFb& f, uint32_t t, const char* version) {
+    fbClear(f, false);
+    const int W = f.w, H = f.h;
+    // 1. wordmark "JMSCNC" at 4x, revealed left -> right under a cutting tool
+    const char* wm = "JMSCNC";
+    int ww = textW(wm, 4), wx = (W - ww) / 2, wy = 10;
+    float cut = t < 800 ? t / 800.f : 1.f;
+    int cx = wx + (int)(cut * (ww + 4));
+    fbText(f, wx, wy, wm, 4, true);
+    if (cut < 1.f) {
+        fbFill(f, cx, wy - 1, W - cx, 30, false);  // not cut yet
+        fbVLine(f, cx, wy - 6, wy + 30);           // tool
+        fbVLine(f, cx + 1, wy - 6, wy + 30);
+        for (int i = 0; i < 4; i++) {              // chips flying off the cut
+            int px = cx + 3 + (int)((t / 7 + i * 13) % 12), py = wy + 4 + (int)((t / 5 + i * 17) % 22);
+            fbSet(f, px, py, true);
+        }
+    }
+    // 2. the stock: a bar with a twist pattern that scrolls (it spins)
+    int sy = 48, sx0 = 26, sx1 = W - 26;
+    fbFrame(f, sx0, sy, sx1 - sx0, 12);
+    fbFill(f, sx0 - 6, sy - 3, 6, 18, true);  // chuck jaws
+    fbFill(f, sx1, sy + 3, 5, 6, true);       // tail centre
+    int ph = (int)(t / 25) % 8;
+    for (int x = sx0 + 2 - 8 + ph; x < sx1 - 1; x += 8)
+        for (int k = 0; k < 10; k++) {
+            int px = x + k / 2;
+            if (px > sx0 && px < sx1 - 1) fbSet(f, px, sy + 1 + k, true);
+        }
+    // 3. tagline, typed
+    const char* l1 = "Spin the stock.";
+    const char* l2 = "Read the signal.";
+    char buf[20];
+    int n1 = t < 800 ? 0 : (int)((t - 800) / 45), n2 = t < 1500 ? 0 : (int)((t - 1500) / 45);
+    int L1 = (int)strlen(l1), L2 = (int)strlen(l2);
+    if (n1 > L1) n1 = L1;
+    if (n2 > L2) n2 = L2;
+    memcpy(buf, l1, n1); buf[n1] = 0;
+    fbText(f, (W - textW(l1, 1)) / 2, 68, buf, 1, true);
+    memcpy(buf, l2, n2); buf[n2] = 0;
+    fbText(f, (W - textW(l2, 1)) / 2, 78, buf, 1, true);
+    if (((t / 200) & 1) && n2 < L2) {  // block cursor after the last typed letter
+        bool first = n1 < L1;
+        const char* l = first ? l1 : l2;
+        int n = first ? n1 : n2;
+        memcpy(buf, l, n);
+        buf[n] = 0;
+        fbFill(f, (W - textW(l, 1)) / 2 + (n ? textW(buf, 1) + 1 : 0), first ? 68 : 78, 5, 7, true);
+    }
+    // 4. the signal: quiet trace that swings in the middle, scrolling
+    if (t > 1200) {
+        float amp = t > 2000 ? 1.f : (t - 1200) / 800.f;
+        int py = -1;
+        for (int x = 8; x < W - 8; x++) {
+            float u = (x - 8) / (float)(W - 16), env = sinf(u * 3.14159f);
+            int y = 98 + (int)(amp * 7 * env * sinf(u * 22 + t * 0.012f));
+            if (py >= 0) fbVLine(f, x, py < y ? py : y, (py < y ? y : py) + 1);
+            py = y;
+        }
+    }
+    fbHLine(f, 0, W, 108);
+    if (version) fbText(f, 2, H - 9, version, 1, true);
+    fbText(f, W - 2 - textW("jmscnc.com", 1), H - 9, "jmscnc.com", 1, true);
+}
+
+}  // namespace trip
+}  // namespace csi

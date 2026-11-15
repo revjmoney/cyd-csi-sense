@@ -5,6 +5,8 @@
 // Jean-Philippe Aumasson and Daniel J. Bernstein (public domain / CC0 reference code).
 #include "perimeter.h"
 
+#include "field.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -93,6 +95,10 @@ uint8_t openFrame(const uint8_t* buf, size_t len, const GroupKey& g) {
         if (n > kMaxEntries || len != summarySize(n)) return 0;
     } else if (h.type == PT_CTRL) {
         if (len != sizeof(PCtrl)) return 0;
+    } else if (h.type == PT_STATE) {
+        if (len != sizeof(PState)) return 0;
+    } else if (h.type == PT_HEALTH) {
+        if (len != sizeof(PHealth)) return 0;
     } else if (h.type == PT_LAYOUT) {
         if (len < sizeof(PLayoutHead) + 8) return 0;
         PLayoutHead lh;
@@ -301,6 +307,11 @@ int PerimMap::ensureLink(uint16_t a, uint16_t b) {
     links[fr].used = true;
     links[fr].a = a;
     links[fr].b = b;
+    if (const TuneRec* t = findTune(a, b)) {
+        links[fr].sens = t->sens20 / 20.f;
+        links[fr].thr = t->thr20 / 20.f;
+        links[fr].clearMs = t->clearMs;
+    }
     layoutDirty = true;
     return fr;
 }
@@ -310,6 +321,10 @@ void PerimMap::touchNode(uint16_t id, uint16_t vbat, uint8_t hops, uint8_t flags
     int i = ensureNode(id, nowMs);
     if (i < 0) return;
     nodes[i].lastMs = nowMs;
+    if (nowMs) {
+        nodes[i].heard = true;
+        nodes[i].lost = false;
+    }
     nodes[i].vbat = vbat;
     nodes[i].hops = id == baseId ? 0 : hops;
     nodes[i].flags = flags | (id == baseId ? PF_BASE : 0);
@@ -580,6 +595,45 @@ static bool segCross(float ax, float ay, float bx, float by, float cx, float cy,
 
 void PerimMap::update(uint32_t nowMs) {
     if (layoutDirty) layout();
+    // NODE LOST: heard earlier, silent now. A lost node is never shown as CLEAR.
+    for (auto& n : nodes) {
+        if (!n.used || n.id == baseId || !n.heard) continue;
+        bool silent = nowMs - n.lastMs > kLostMs;
+        if (silent && !n.lost) { n.lost = true; n.lostSinceMs = nowMs; }
+    }
+    // Per-link tuning: effective score, trip with time-to-clear, learn window peaks.
+    bool learn = learning(nowMs);
+    for (auto& l : links) {
+        if (!l.used) continue;
+        float raw = l.score(nowMs);
+        float thr = l.thr < 0.05f ? 1.f : l.thr;
+        l.eff = raw * l.sens / thr;
+        if (l.eff > 1.0f) {
+            if (!l.trip) l.tripSinceMs = nowMs;
+            l.trip = true;
+            l.overMs = nowMs;
+        } else if (l.trip && nowMs - l.overMs >= l.clearMs) {
+            l.trip = false;
+        }
+        if (learn) {
+            bool fresh = (l.tAB && nowMs - l.tAB < 3500) || (l.tBA && nowMs - l.tBA < 3500);
+            if (fresh) {
+                l.learnSeen = true;
+                if (raw > l.learnPeak) l.learnPeak = raw;
+            }
+        }
+    }
+    if (learnUntilMs && !learn && !learnDone) {
+        learnedLinks = 0;
+        for (auto& l : links) {
+            if (!l.used || !l.learnSeen) continue;
+            float t = field::learnThreshold(l.learnPeak, l.sens);
+            setTune(l.a, l.b, l.sens, t, -1);
+            learnedLinks++;
+        }
+        learnDone = true;
+        learnUntilMs = 0;
+    }
     struct D { float ax, ay, bx, by, w; uint16_t a, b; };
     D d[kMaxLinks];
     int nd = 0;
@@ -587,12 +641,13 @@ void PerimMap::update(uint32_t nowMs) {
     contact.linkA = contact.linkB = 0;
     for (auto& l : links) {
         if (!l.used) continue;
-        float s = l.score(nowMs);
+        float s = l.eff;
         if (s > best) { best = s; contact.linkA = l.a; contact.linkB = l.b; }
-        if (s <= 1.0f) continue;
+        if (!l.trip) continue;
         int ia = findNode(l.a), ib = findNode(l.b);
         if (ia < 0 || ib < 0) continue;
         float w = (s > 6 ? 6 : s) - 1.0f;
+        if (w < 0.05f) w = 0.05f;  // held by time-to-clear
         d[nd++] = {(float)nodes[ia].x, (float)nodes[ia].y, (float)nodes[ib].x, (float)nodes[ib].y, w, l.a, l.b};
     }
     contact.strength = best;
@@ -681,6 +736,87 @@ void PerimMap::setGrid(GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing) 
     if (nWedge) grid.nWedge = nWedge;
     if (nRing) grid.nRing = nRing;
     nCells = 0;
+}
+
+bool PerimMap::setTune(uint16_t a, uint16_t b, float sens, float thr, int clearMs) {
+    if (a == b) return false;
+    if (a > b) { uint16_t t = a; a = b; b = t; }
+    if (sens < 0.25f) sens = 0.25f;
+    if (sens > 4.f) sens = 4.f;
+    if (thr < 1.f) thr = 1.f;
+    if (thr > 12.f) thr = 12.f;
+    int i = 0;
+    for (; i < nTunes; i++) if (tunes[i].a == a && tunes[i].b == b) break;
+    if (i == nTunes) {
+        if (nTunes >= kMaxTunes) return false;
+        nTunes++;
+        tunes[i] = TuneRec();
+        tunes[i].a = a;
+        tunes[i].b = b;
+    }
+    tunes[i].sens20 = (uint8_t)(sens * 20.f + 0.5f);
+    tunes[i].thr20 = (uint8_t)(thr * 20.f + 0.5f);
+    if (clearMs >= 0) tunes[i].clearMs = (uint16_t)(clearMs > 30000 ? 30000 : clearMs);
+    for (auto& l : links) {
+        if (!l.used || l.a != a || l.b != b) continue;
+        l.sens = tunes[i].sens20 / 20.f;
+        l.thr = tunes[i].thr20 / 20.f;
+        l.clearMs = tunes[i].clearMs;
+    }
+    return true;
+}
+
+const TuneRec* PerimMap::findTune(uint16_t a, uint16_t b) const {
+    if (a > b) { uint16_t t = a; a = b; b = t; }
+    for (int i = 0; i < nTunes; i++) if (tunes[i].a == a && tunes[i].b == b) return &tunes[i];
+    return nullptr;
+}
+
+void PerimMap::clearTunes() {
+    nTunes = 0;
+    for (auto& l : links) { l.sens = 1.f; l.thr = 1.f; l.clearMs = 0; }
+}
+
+void PerimMap::learnBegin(uint32_t nowMs, uint32_t durMs) {
+    if (durMs < 5000) durMs = 5000;
+    if (durMs > 600000) durMs = 600000;
+    learnStartMs = nowMs;
+    learnUntilMs = nowMs + durMs;
+    if (!learnUntilMs) learnUntilMs = 1;
+    learnDone = false;
+    learnedLinks = 0;
+    for (auto& l : links) { l.learnPeak = 0; l.learnSeen = false; }
+}
+
+void PerimMap::health(const PHealth& h, uint32_t nowMs) {
+    int i0 = findNode(h.orig);
+    uint8_t hops = i0 >= 0 ? nodes[i0].hops : 0xff;
+    touchNode(h.orig, h.vbatMv, hops, h.flags, nowMs);
+    int i = findNode(h.orig);
+    if (i < 0) return;
+    MapNode& n = nodes[i];
+    n.hasHealth = true;
+    n.upS = h.upS;
+    n.upAtMs = nowMs;
+    n.rssiBest = h.rssiBest;
+    n.outPin = h.outPin;
+    n.outKind = h.outKind;
+    n.nNbr = h.nNbr;
+}
+
+int PerimMap::lostCount() const {
+    int k = 0;
+    for (auto& n : nodes) if (n.used && n.lost) k++;
+    return k;
+}
+
+int PerimMap::bestRssiOf(uint16_t id) const {
+    int best = 0;
+    for (auto& l : links) {
+        if (!l.used || (l.a != id && l.b != id) || l.rssi <= -100) continue;
+        if (best == 0 || l.rssi > best) best = l.rssi;
+    }
+    return best;
 }
 
 void PerimMap::tickMorph(uint32_t nowMs) {
@@ -1017,7 +1153,7 @@ void PerimMap::tickGrid(uint32_t nowMs) {
         if (!l.used) continue;
         int ia = findNode(l.a), ib = findNode(l.b);
         if (ia < 0 || ib < 0) continue;
-        float s = l.score(nowMs);
+        float s = l.eff;  // tuned (raw when untuned)
         float motionW = 0, occW = 0;
         if (s > 1.0f) motionW = (s > 7.f ? 6.f : s - 1.0f);
         else if (s >= 0.35f) occW = s;  // mid-band presence / breathing stand-in

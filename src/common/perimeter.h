@@ -38,7 +38,7 @@ constexpr uint8_t kPVer = 2;
 constexpr int kMapSize = 1000;   // map units, square
 constexpr int kTrailMax = 24;
 
-enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3, PT_LAYOUT = 4 };
+enum PType : uint8_t { PT_BEACON = 1, PT_SUMMARY = 2, PT_CTRL = 3, PT_LAYOUT = 4, PT_STATE = 5, PT_HEALTH = 6 };
 enum PFlags : uint8_t {
     PF_BASE = 1, PF_LOWPOWER = 2, PF_NODE_BUILD = 4,
     PF_HAS_DISPLAY = 8, PF_DISP_ON = 16
@@ -71,7 +71,9 @@ struct __attribute__((packed)) PBeacon {
     uint32_t joinSeq;     // 1 = first to join, 0 = unassigned; lower wins master election
     uint64_t tag;
 };
-enum PCtrlCmd : uint8_t { PC_JOIN = 1, PC_ASSIGN = 2, PC_DISP = 3 };
+// PC_OUT: master -> one node: nodeNum = GPIO (0xff none), disp = OutKind | activeLow << 4,
+// joinSeq = alert mask. Single hop, best effort; the node reports its pin in PT_HEALTH.
+enum PCtrlCmd : uint8_t { PC_JOIN = 1, PC_ASSIGN = 2, PC_DISP = 3, PC_OUT = 4 };
 struct __attribute__((packed)) PCtrl {
     PHeader h;
     uint8_t cmd, nodeNum;
@@ -98,6 +100,43 @@ struct __attribute__((packed)) PLayoutNode {
     uint8_t nodeNum;
     uint8_t pad;
 };
+// Master field state flood (arm mode, walk test, alarm, chirp trigger, calibration wizard step).
+enum SFlags : uint8_t {
+    SF_WALK = 1, SF_ALARM = 2, SF_INVERT = 4, SF_TEST = 8, SF_LEARN = 16, SF_SCHED = 32
+};
+struct __attribute__((packed)) PState {
+    PHeader h;
+    uint16_t seq;
+    uint8_t ttl;
+    uint8_t mode;         // field::ArmMode (effective)
+    uint8_t flags;        // SFlags
+    uint8_t alertKind;    // field::AlertKind of the newest alert
+    uint16_t alertSeq;    // bumps once per alert; nodes chirp when it changes
+    uint16_t linkA, linkB;  // newest tripped link (0 = none)
+    uint8_t strengthx10;
+    uint8_t lostN;        // nodes currently NODE LOST
+    uint8_t wizStep;      // calibration wizard step (0 = off)
+    uint8_t pad;
+    uint16_t wizA, wizB;
+    uint64_t tag;
+};
+// Node health, flooded toward the master every few seconds (gradient relay like summaries).
+struct __attribute__((packed)) PHealth {
+    PHeader h;
+    uint16_t orig, seq;
+    uint8_t ttl, txHops;
+    uint32_t upS;
+    uint16_t vbatMv;      // 0 = not readable
+    int8_t rssiBest;      // strongest neighbour RSSI heard (dBm), 0 = none
+    uint8_t outPin;       // 0xff = none
+    uint8_t outKind;      // field::OutKind | activeLow << 4
+    uint8_t nNbr;
+    uint8_t flags;        // PF_* of the origin
+    uint8_t pad;
+    uint64_t tag;
+};
+static_assert(sizeof(PState) <= 250 && sizeof(PHealth) <= 250, "ESP-NOW payload limit");
+
 constexpr size_t layoutSize(int n) {
     return sizeof(PLayoutHead) + (size_t)n * sizeof(PLayoutNode) + 8;
 }
@@ -288,6 +327,25 @@ struct MapNode {
     bool slotLocked = false;  // manual slot assignment; overrides auto-arrange
     uint8_t nodeNum = 0;   // stable 1..N cluster number
     uint32_t joinSeq = 0;
+    // health (master side)
+    bool heard = false;      // heard since boot (a node only loaded from NVS is "waiting")
+    bool lost = false;       // was heard, now silent for more than kLostMs: NODE LOST
+    uint32_t lostSinceMs = 0;
+    bool hasHealth = false;
+    uint32_t upS = 0, upAtMs = 0;  // uptime from PT_HEALTH, and when it arrived
+    int8_t rssiBest = 0;     // node's strongest neighbour (from PT_HEALTH)
+    uint8_t outPin = 0xff, outKind = 0, nNbr = 0;
+};
+constexpr uint32_t kLostMs = 12000;  // silent this long after being heard = NODE LOST
+
+// Per-link tuning (saved by the app). Effective score = raw * sens / thr; tripped while > 1,
+// held for clearMs after it last exceeded 1 (time-to-clear).
+constexpr int kMaxTunes = 48;
+struct TuneRec {
+    uint16_t a = 0, b = 0;     // a < b
+    uint8_t sens20 = 20;       // sensitivity x20 (1.0 = 20), 0.25..4
+    uint8_t thr20 = 20;        // threshold x20 (1.0 = 20), 1..12 (learn sets this)
+    uint16_t clearMs = 0;      // 0 = clear immediately (old behaviour)
 };
 struct MapLink {
     bool used = false;
@@ -296,6 +354,14 @@ struct MapLink {
     uint32_t tAB = 0, tBA = 0;
     int8_t rssi = -100;
     float score(uint32_t nowMs) const;
+    // tuning (copied from the tune table) + runtime trip state
+    float sens = 1.f, thr = 1.f;
+    uint16_t clearMs = 0;
+    bool trip = false;
+    uint32_t overMs = 0, tripSinceMs = 0;
+    float eff = 0;           // raw * sens / thr at the last update
+    float learnPeak = 0;     // raw peak during a learn window
+    bool learnSeen = false;
 };
 struct ContactEst {
     bool active = false;
@@ -335,6 +401,17 @@ public:
     void clearTapeLink(uint16_t a, uint16_t b);
     void setGrid(GridKind k, uint8_t nDiv, uint8_t nWedge, uint8_t nRing);
     void setView(MapView v) { view = v; }
+    // per-link tuning
+    bool setTune(uint16_t a, uint16_t b, float sens, float thr, int clearMs);  // clearMs < 0 = keep
+    const TuneRec* findTune(uint16_t a, uint16_t b) const;
+    void clearTunes();
+    void learnBegin(uint32_t nowMs, uint32_t durMs);
+    void learnCancel() { learnUntilMs = 0; learnDone = false; }
+    bool learning(uint32_t nowMs) const { return learnUntilMs && (int32_t)(learnUntilMs - nowMs) > 0; }
+    // health
+    void health(const PHealth& h, uint32_t nowMs);
+    int lostCount() const;
+    int bestRssiOf(uint16_t id) const;  // strongest map link RSSI involving the node, 0 none
     // expected tripwire pairs as node ids (0 = empty slot, still has coordinates in slotX/Y)
     int expectedPairs(uint16_t* a, uint16_t* b, int max) const;
     uint16_t occupant(int slot) const;  // 0 if empty
@@ -367,6 +444,12 @@ public:
     float sideM[kMaxNodes] = {}, sideUnc[kMaxNodes] = {};
     bool sideTape[kMaxNodes] = {};
     uint16_t sideA[kMaxNodes] = {}, sideB[kMaxNodes] = {};
+
+    TuneRec tunes[kMaxTunes];
+    int nTunes = 0;
+    uint32_t learnUntilMs = 0, learnStartMs = 0;
+    bool learnDone = false;   // set by update() when a window ends; the app clears it after saving
+    int learnedLinks = 0;
 
     MapView view = VIEW_BOTH;
     GridCfg grid;

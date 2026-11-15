@@ -213,6 +213,44 @@ join order. Pick a shape, wait until the HUD no longer says waiting for nodes, l
 each link can calibrate, then walk it. Node serial `status` prints MASTER/follower, node number, id, hops,
 neighbours, every link score, and estimated distance / bearing when a layout is available.
 
+## Field-test tools (PERIMETER, master CYD)
+
+Built for checking a kit outdoors in daylight. Step-by-step list: [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md).
+**Not run on hardware yet**; screenshots below are renders with DEMO values.
+
+- **FIELD tab** on the master CYD (ARM / TEST / HEALTH / CAL / LOG) and matching dashboard cards.
+- **Arm / disarm / quiet** with up to 4 schedule windows (needs a clock; the dashboard sends the browser's time
+  because the PERIMETER soft-AP has no internet). Disarmed followers show a calm idle animation.
+- **Walk test**: every trip flashes screens and LEDs and chirps once, logged as WALK, no alarm, no relay.
+- **Daylight test mode**: full screen, backlight 100 %, big readouts, a bar per link, INVERT (black on white,
+  also on follower 1-bit screens).
+- **Health**: supply voltage (n/a without a divider), RSSI (est.), last seen, uptime per node; **NODE LOST** after
+  12 s of silence, so a dead node never shows as CLEAR.
+- **Per-link tuning**: sensitivity, threshold and time-to-clear per link, saved in NVS; **learn empty area**
+  sets thresholds from a quiet window.
+- **Calibration wizard** per node pair (stand at A, walk to B, tape + CAL), refits the range model; untaped
+  distances stay **est. ±**.
+- **Event log**: 96 events, web table, CSV download, 12 s grid-heatmap replay of the last trip.
+- **Outputs**: one buzzer / piezo / relay GPIO per unit (master or bare node), a chirp pattern per alert kind.
+- **Alerts**: the stick figure is joined by a cat, a raccoon and a ninja, picked at random and alternating with
+  the multilingual alert words. New 1-bit boot splash with the JMSCNC wordmark.
+
+The master must be a CYD (a bare node elected master has no arm state, log or outputs; nodes then fall back to
+their local behaviour). Reflash every unit: the new frames are not understood by older firmware. Serial on the
+master: `arm | disarm | quiet | walk on|off | testmode on|off | invert on|off | learn <s> | tune <a> <b> <sens>
+<thr> <clearms> | out <pin> <kind> [low] | outnode <id> <pin> <kind> | chirp <kind> | events | wiz ...`. On a bare
+node: `out <pin> <buzzer|piezo|relay> [low] | chirp <kind> | vbat <pin> <divider>`.
+
+| | | |
+|---|---|---|
+| ![arm](docs/media/cyd-field-arm-render.png) | ![test](docs/media/cyd-test-mode-render.png) | ![test inverted](docs/media/cyd-test-mode-invert-render.png) |
+| ![health](docs/media/cyd-field-health-render.png) | ![cal](docs/media/cyd-field-cal-render.png) | ![log](docs/media/cyd-field-log-render.png) |
+| ![critters](docs/media/critter-strip-render.png) | ![calm](docs/media/node-calm-disarmed-render.gif) | ![splash](docs/media/boot-splash-1bit-render.gif) |
+
+*Renders, not photos. Colour screens: mock-ups at `ui_field.cpp` coordinates with DEMO values. 1-bit scenes:
+drawn by the firmware's own `tripwire_anim.cpp`. Dashboard cards with DEMO data:
+[web-field-demo.png](docs/media/web-field-demo.png).*
+
 ## Build and flash
 
 1. Install [PlatformIO](https://platformio.org/install) (`pip install platformio`).
@@ -227,14 +265,17 @@ neighbours, every link score, and estimated distance / bearing when a layout is 
 5. Monitor: `pio device monitor -e cyd` (921600 baud).
 
 Toolchain: PlatformIO `espressif32@6.9.0`, Arduino-ESP32 2.0.17 (ESP-IDF 4.4.7), whose prebuilt WiFi library ships
-with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of v0.4.0 (Auto shape, RSSI ranging / MDS dimensions, grid mode):
+with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of the field-test tools (devlog 12):
 
 | env | RAM (static) | flash |
 |---|---|---|
-| cyd | 33.0 % (108,048 B) | 58.9 % of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
-| cyd-node | 32.0 % (105,016 B) | 58.3 % of a 1.9 MB app partition (`min_spiffs`) |
-| helper | 14.5 % (47,364 B) | 61.1 % |
-| node | 14.3 % (47,020 B) | 60.8 % |
+| cyd | 26.8 % (87,920 B) | 60.9 % (1,197,037 B) of a 1.9 MB app partition (`min_spiffs`, LittleFS for zones) |
+| cyd-node | 25.9 % (84,896 B) | 60.3 % (1,184,801 B) of a 1.9 MB app partition (`min_spiffs`) |
+| helper | 14.6 % (47,924 B) | 62.1 % (814,061 B) |
+| node | 14.5 % (47,572 B) | 61.8 % (809,609 B) |
+
+Static RAM on the CYD went down from 108,048 B because the 12 KB perimeter map copies moved to the heap; heap
+use went up by about the same. Free heap on a running board has not been measured yet.
 
 The CYD allocates its big buffers on the heap only when needed: the HUD sprite (20 KB) while HUD is open, the
 waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER. The 1-bit node / retro path
@@ -326,6 +367,8 @@ cells are approximate; figures in these images are DEMO values, labelled est. ±
   AP from heard beacons, REBASELINE, CSV mode, ABOUT. In PERIMETER: **SHAPE**, **THEME** (colour or 1-bit retro),
   **SCREENS** (node displays on/off) and **SLOTS** (manual slot assignment). Mode and channel changes need
   **APPLY** (both boards reboot).
+- **FIELD** (PERIMETER, master CYD): ARM / TEST / HEALTH / CAL / LOG pages, see
+  [Field-test tools](#field-test-tools-perimeter-master-cyd).
 - **Dashboard:** `http://cyd-csi.local` (or the IP on the serial log) when the CYD joined your WiFi or hotspot.
   Otherwise join the CYD's own `CYD-CSI-xxxx` soft-AP (password = `CFG_STANDALONE_AP_PASS`) and open
   `http://192.168.4.1`.
@@ -446,23 +489,30 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
 29. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
 30. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
     link range you get between nodes with your antennas (open field and through a wall).
+31. [ ] Field-test tools (arm / walk test / health / NODE LOST / calibration wizard / learn / outputs / event log /
+    daylight test mode): work through [`docs/FIELD_TEST.md`](docs/FIELD_TEST.md) outdoors.
 
 ## Project layout
 
 ```
 src/common/   portable DSP + sensing (csi_dsp, sensing), perimeter core (perimeter.*), radio,
               perimeter node runtime (perim_node.*), 1-bit drawing + transitions (bitbit.*, font5x7.h),
-              tripwire stick-figure sequence (tripwire_anim.*),
+              tripwire stick-figure + critter sequences (tripwire_anim.*),
+              field-test logic: arm/schedule, chirps, event log, replay, cal fit (field.*),
+              buzzer/relay output driver (out_gpio.*),
               settings, protocol
 src/cyd/      CYD firmware: engine, touch UI + HUD, perimeter base (perim_base.*), follower 1-bit
-              node screen (node_ui.*), web dashboard, board init
+              node screen (node_ui.*), web dashboard, board init, field-test master logic
+              (field_base.*), FIELD tab (ui_field.*), field HTTP API (web_field.*)
 src/helper/   helper firmware (also the `node` env with -DCSI_NODE_ONLY)
 web/          dashboard page (gzipped into the firmware at build time)
 include/      csi_config.example.h (copy to csi_config.h)
 test/host/    PC unit tests, synthetic log generator, perimeter ring simulator
 tools/        csi_tool.py (log/plot/raw/train), make_media.py, render_perimeter.py, demo_server.py,
-              render_cyd_mock.py, render_shapes.py, render_tripwire.py
+              render_cyd_mock.py, render_shapes.py, render_tripwire.py, render_field.py
+              (+ render_critters.cpp)
 docs/devlog/  dated build notes (TEASER / DEEPDIVE)
+docs/FIELD_TEST.md  daylight field-test checklist
 docs/media/   diagrams, simulated plots, renders (each labelled)
 ```
 

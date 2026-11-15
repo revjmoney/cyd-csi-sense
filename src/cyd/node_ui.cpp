@@ -17,6 +17,7 @@
 #include "perim_node.h"
 #include "proto.h"
 #include "tripwire_anim.h"
+#include "field.h"
 
 using namespace csi;
 using namespace csi::bitbit;
@@ -40,6 +41,9 @@ static lgfx::LGFX_Sprite s_spr(&tft);
 static constexpr uint16_t kAmber = 0xFD20;  // #FF8C00
 static constexpr uint16_t kDim = 0x6A00;    // dark amber for scanlines / dim text
 static constexpr uint16_t kBlk = 0x0000;
+static constexpr uint16_t kWhite = 0xFFFF, kLGrey = 0x9CD3;  // inverted (daylight) palette
+static bool s_inv = false;
+void retroSetInvert(bool inv) { s_inv = inv; }
 
 void nodeUiBegin() {
     if (s_inited) return;
@@ -97,7 +101,8 @@ static void blitFb(const BitFb& f, uint32_t nowMs) {
         bool dim = ((y + phase) & 1) != 0;
         for (int x = 0; x < kW; x++) {
             bool on = fbGet(f, x, y);
-            s_spr.drawPixel(x, y, on ? (dim ? kDim : kAmber) : kBlk);
+            if (s_inv) s_spr.drawPixel(x, y, on ? kBlk : (dim ? kLGrey : kWhite));  // ink on paper for sunlight
+            else s_spr.drawPixel(x, y, on ? (dim ? kDim : kAmber) : kBlk);
         }
     }
     s_spr.pushRotateZoom(&tft, 160, 120, 0, 2.0f, 2.0f);
@@ -137,6 +142,47 @@ void retroTripSeq(uint32_t tMs) {
     csi::trip::seqFrame(s_fb, s_fa, s_fbto, tMs);
 }
 
+void retroBootSplash(uint32_t durMs) {
+    bool was = s_inited;
+    if (!s_inited) nodeUiBegin();
+    uint32_t t0 = millis();
+    while (millis() - t0 < durMs) {
+        csi::trip::bootSplash(s_fb, millis() - t0, "v" CSI_SENSE_VERSION);
+        blitFb(s_fb, millis());
+        delay(16);
+    }
+    if (!was) {  // give the 38 KB sprite back: the colour theme does not need it
+        s_spr.deleteSprite();
+        s_inited = false;
+    }
+}
+
+void retroTripSeqMix(uint32_t tMs, uint32_t seed) {
+    if (!s_inited) nodeUiBegin();
+    csi::trip::seqFrameMix(s_fb, s_fa, s_fbto, tMs, seed);
+}
+
+// Big per-link bars for the daylight walk test on a follower (1.0 = trip line).
+static void linkBars(BitFb& f, const LinkView* lv, int nl, int y0, const LayoutCache* lc) {
+    char line[24];
+    for (int i = 0; i < nl && i < 5; i++) {
+        int y = y0 + i * 12;
+        uint8_t num = 0;
+        if (lc && lc->valid)
+            for (int k = 0; k < lc->n; k++) if (lc->nodes[k].id == lv[i].id) num = lc->nodes[k].nodeNum;
+        if (num) snprintf(line, sizeof(line), "n%u", num);
+        else snprintf(line, sizeof(line), "%02X", lv[i].id & 0xff);
+        fbText(f, 2, y + 1, line, 1, true);
+        int w = (int)(lv[i].score / 3.f * 100);
+        if (w > 100) w = 100;
+        fbFrame(f, 26, y, 102, 9);
+        fbFill(f, 27, y + 1, w, 7, true);
+        fbVLine(f, 26 + 34, y - 1, y + 10);  // 1.0
+        snprintf(line, sizeof(line), "%.1f", lv[i].score);
+        fbText(f, 132, y + 1, line, 1, true);
+    }
+}
+
 void nodeUiLoop() {
     if (!s_inited) nodeUiBegin();
     if (!s_on) {
@@ -163,9 +209,18 @@ void nodeUiLoop() {
         if (lv[i].score > 1.0f) hot++;
         if (lv[i].rssi < 0) { rssiSum += lv[i].rssi; rssiN++; }
     }
-    bool trip = peak > 1.0f;
+    // Master field state (arm mode, walk test, alarm, wizard, invert). Without a fresh state
+    // (older master / bare-node master) fall back to the local link scores, as before.
+    StateCache sc;
+    bool haveSt = nodeCopyState(sc) && now - sc.rxMs < 6000;
+    const PState& ps = sc.s;
+    retroSetInvert(haveSt && (ps.flags & SF_INVERT));
+    bool walk = haveSt && (ps.flags & (SF_WALK | SF_TEST));
+    bool disarmed = haveSt && ps.mode == csi::field::ARM_DISARMED && !walk;
+    static uint32_t seed = 1;
+    bool trip = haveSt ? (ps.flags & SF_ALARM) != 0 : peak > 1.0f;
     bool untrip = !trip && wasTrip;
-    if (trip && !wasTrip) tripSince = now;
+    if (trip && !wasTrip) { tripSince = now; seed = esp_random() | 1; }
     if (untrip) retroCapture();
     wasTrip = trip;
 
@@ -174,9 +229,82 @@ void nodeUiLoop() {
     if (trip) {
         // Stick-figure walk / catch / stumble, then every alert word blinks in
         // and out with a varied transition. Display stays in motion the whole time.
-        retroTripSeq(now - tripSince);
+        retroTripSeqMix(now - tripSince, seed);
         csi::trip::chrome(s_fb, st.nodeNum);
         retroBlit();
+        return;
+    }
+
+    // calibration wizard prompts on the two nodes of the current pair
+    if (haveSt && ps.wizStep >= 1 && ps.wizStep <= 3 && (ps.wizA == st.id || ps.wizB == st.id) && !retroBusy()) {
+        retroClear();
+        fbText(s_fb, 2, 2, "JMSCNC  CAL WIZARD", 1, true);
+        fbHLine(s_fb, 0, kW, 11);
+        bool meA = ps.wizA == st.id;
+        const char* l1 = ps.wizStep == 1 ? (meA ? "STAND" : "WAIT") : ps.wizStep == 2 ? (meA ? "WALK TO" : "WALK TO") : "TAPE +";
+        const char* l2 = ps.wizStep == 1 ? (meA ? "HERE" : "") : ps.wizStep == 2 ? (meA ? "THE OTHER" : "ME") : "CAL";
+        bool blink = (now / 400) & 1;
+        if (blink || ps.wizStep != 2) { fbTextC(s_fb, 30, l1, 3); fbTextC(s_fb, 58, l2, 3); }
+        char line[32];
+        snprintf(line, sizeof(line), "NODE %u  (%s)", st.nodeNum, meA ? "A" : "B");
+        fbTextC(s_fb, 92, line, 1);
+        fbTextC(s_fb, 104, "distances: est. +/-", 1);
+        retroBlit();
+        wasTrip = false;
+        return;
+    }
+
+    // daylight walk test / test mode: big node number, per-link bars, flash on a trip
+    if (walk && !retroBusy()) {
+        static uint16_t lastSeq = 0;
+        static uint32_t flashUntil = 0;
+        if (ps.alertSeq != lastSeq) {
+            if (ps.alertKind == csi::field::AK_WALK) flashUntil = now + 400;
+            lastSeq = ps.alertSeq;
+        }
+        retroClear();
+        char line[32];
+        snprintf(line, sizeof(line), "N%u", st.nodeNum);
+        fbText(s_fb, 2, 2, line, 4, true);
+        fbText(s_fb, 70, 4, (ps.flags & SF_WALK) ? "WALK TEST" : "TEST MODE", 1, true);
+        fbText(s_fb, 70, 14, "no alarm", 1, true);
+        if (ps.linkA) {
+            bool me = ps.linkA == st.id || ps.linkB == st.id;
+            snprintf(line, sizeof(line), "%s x%.1f", me ? "LAST: ME" : "LAST: other", ps.strengthx10 / 10.f);
+            fbText(s_fb, 70, 24, line, 1, true);
+        }
+        LayoutCache lc2;
+        bool hl = nodeCopyLayout(lc2);
+        linkBars(s_fb, lv, nl, 40, hl ? &lc2 : nullptr);
+        if (ps.lostN) {
+            snprintf(line, sizeof(line), "NODE LOST x%u", ps.lostN);
+            fbText(s_fb, 2, 108, line, 1, true);
+        }
+        if (now < flashUntil) {  // invert the whole frame: easy to see from across a yard
+            for (size_t i = 0; i < sizeof(s_mem); i++) s_mem[i] = (uint8_t)~s_mem[i];
+        }
+        retroBlit();
+        wasTrip = false;
+        return;
+    }
+
+    // disarmed: calm idle (sleeping critter, slack wire), still always moving
+    if (disarmed && !retroBusy()) {
+        retroClear();
+        fbText(s_fb, 2, 2, "JMSCNC", 1, true);
+        char line[32];
+        snprintf(line, sizeof(line), "NODE %u", st.nodeNum);
+        fbText(s_fb, kW - 2 - textW(line, 1), 2, line, 1, true);
+        fbHLine(s_fb, 0, kW, 11);
+        csi::trip::calmScene(s_fb, now, st.id);
+        fbTextC(s_fb, 16, "DISARMED", 2);
+        if (ps.lostN) {
+            snprintf(line, sizeof(line), "NODE LOST x%u", ps.lostN);
+            fbTextC(s_fb, 34, line, 1);
+        }
+        if (untrip) retroPresent(BT_CRT);
+        retroBlit();
+        wasTrip = false;
         return;
     }
 
@@ -200,6 +328,10 @@ void nodeUiLoop() {
 
     retroClear();
     fbText(s_fb, 2, 2, "JMSCNC", 1, true);
+    if (haveSt) {
+        const char* mw = csi::field::armName((csi::field::ArmMode)ps.mode);
+        fbText(s_fb, kW - 2 - textW(mw, 1), 2, mw, 1, true);
+    }
     fbHLine(s_fb, 0, kW, 11);
 
     LayoutCache lc;
@@ -306,7 +438,11 @@ void nodeUiLoop() {
 
     int mx = 4 + (int)((now / 40) % (kW - 16));
     retroMascot(s_fb, mx, 110, now);
-    fbText(s_fb, 110, 112, "CSI-SENSE", 1, true);
+    if (haveSt && ps.lostN && ((now / 400) & 1)) {
+        char ll[20];
+        snprintf(ll, sizeof(ll), "NODE LOST x%u", ps.lostN);
+        fbText(s_fb, 84, 112, ll, 1, true);
+    } else fbText(s_fb, 110, 112, "CSI-SENSE", 1, true);
 
     if (untrip) retroPresent(BT_CRT);
     retroBlit();

@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
+#include <math.h>
 #include <string.h>
 
 #include "csi_dsp.h"
@@ -40,6 +41,14 @@ static LayoutCache s_layout;
 static uint16_t s_layoutSrc = 0;
 static float s_orientDeg = 0;
 static Units s_units = UNIT_M;
+static StateCache s_state;
+static uint16_t s_stateSeqTx = 0;
+static uint16_t s_lastAlertSeq = 0;
+static HealthSink s_onHealth;
+static AlertSink s_onAlert;
+static OutSink s_onOut;
+static Dedupe s_ddH;  // health floods have their own (orig, seq) space
+static volatile uint8_t s_outPin = 0xff, s_outKind = 0;
 
 static void loadLocal() {
     Preferences pr;
@@ -131,6 +140,9 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
             num = s_el.assignNext(c.h.src, nullptr, &js);
             portEXIT_CRITICAL(&s_mux);
             sendCtrl(PC_ASSIGN, c.h.src, num, js, 0xff);
+        } else if (c.cmd == PC_OUT && c.target == s_id) {
+            if (s_onOut) s_onOut(c.nodeNum == 0xff ? -1 : (int)c.nodeNum, (uint8_t)(c.disp & 0x0f), (c.disp >> 4) & 1,
+                                 (uint16_t)(c.joinSeq & 0xffff));
         } else if (c.cmd == PC_DISP && (c.target == 0 || c.target == s_id)) {
             bool on = c.disp != 0;
             s_dispOn = on;
@@ -176,6 +188,66 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
         }
         return;
     }
+    if (type == PT_STATE) {
+        PState st;
+        memcpy(&st, data, sizeof(st));
+        if (st.h.src == s_id) return;
+        portENTER_CRITICAL(&s_mux);
+        bool seen = s_state.valid && s_state.s.seq == st.seq && now - s_state.rxMs < 3000;
+        bool first = !s_state.valid;
+        bool fire = false;
+        if (!seen) {
+            s_state.valid = true;
+            s_state.rxMs = now;
+            s_state.s = st;
+            if (first) {
+                s_lastAlertSeq = st.alertSeq;
+                fire = (st.flags & SF_ALARM) && st.alertKind == 1;  // join mid-alarm: still sound it
+            } else if (st.alertSeq != s_lastAlertSeq) {
+                s_lastAlertSeq = st.alertSeq;
+                fire = st.alertKind != 0;
+            }
+        }
+        uint8_t myHops = s_nt.hopsToBase(C.isBase);
+        portEXIT_CRITICAL(&s_mux);
+        if (seen) return;
+        if (fire && s_onAlert) s_onAlert(st.alertKind, st);
+        if (!C.isBase && st.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, st.ttl)) {
+            Frame f;
+            f.len = (uint16_t)len;
+            memcpy(f.buf, data, len);
+            PState* ps = (PState*)f.buf;
+            ps->ttl--;
+            ps->h.src = s_id;
+            sealFrame(f.buf, f.len, s_key);
+            xQueueSend(s_relayQ, &f, 0);
+        }
+        return;
+    }
+    if (type == PT_HEALTH) {
+        PHealth hh;
+        memcpy(&hh, data, sizeof(hh));
+        if (hh.orig == s_id) return;
+        portENTER_CRITICAL(&s_mux);
+        bool dup = s_ddH.seen(hh.orig, hh.seq);
+        uint8_t myHops = s_nt.hopsToBase(C.isBase);
+        portEXIT_CRITICAL(&s_mux);
+        if (dup) return;
+        Frame f;
+        f.len = (uint16_t)len;
+        memcpy(f.buf, data, len);
+        if (C.isBase) xQueueSend(s_sumQ, &f, 0);
+        if (shouldRelay(C.isBase, myHops, hh.txHops, hh.ttl)) {
+            PHealth* ph = (PHealth*)f.buf;
+            ph->ttl--;
+            ph->h.src = s_id;
+            ph->txHops = myHops;
+            sealFrame(f.buf, f.len, s_key);
+            xQueueSend(s_relayQ, &f, 0);
+        }
+        return;
+    }
+    if (type != PT_SUMMARY) return;
     PSummaryHead h;
     memcpy(&h, data, sizeof(h));
     if (h.orig == s_id) return;
@@ -288,6 +360,40 @@ static void csiTask(void*) {
         sealFrame(f.buf, f.len, s_key);
         if (radioEspNowBroadcast(f.buf, f.len)) s_sumTx++;
         if (C.isBase) xQueueSend(s_sumQ, &f, 0);
+        // node health every ~5 s (uptime, supply, strongest neighbour, output pin)
+        static uint32_t nextHealth = 0;
+        static uint16_t hseq = 0;
+        if ((int32_t)(now - nextHealth) >= 0) {
+            nextHealth = now + 5000;
+            PHealth hh = {};
+            hh.h = {kMagicP, kPVer, PT_HEALTH, s_key.id, s_id};
+            hh.orig = s_id;
+            hh.seq = ++hseq;
+            hh.ttl = kTtl;
+            hh.txHops = h.hops;
+            hh.upS = now / 1000;
+            hh.vbatMv = s_vbat;
+            int best = 0;
+            int nn = 0;
+            for (int i = 0; i < kMaxNbr; i++) {
+                if (!nb[i].used) continue;
+                nn++;
+                int r = (int)lroundf(nb[i].rssi);
+                if (r < 0 && (best == 0 || r > best)) best = r;
+            }
+            hh.rssiBest = (int8_t)best;
+            hh.outPin = s_outPin;
+            hh.outKind = s_outKind;
+            hh.nNbr = (uint8_t)nn;
+            hh.flags = (C.isBase ? PF_BASE : 0) | (C.lowPower ? PF_LOWPOWER : 0) | (C.nodeBuild ? PF_NODE_BUILD : 0)
+                     | (C.hasDisplay ? PF_HAS_DISPLAY : 0);
+            portENTER_CRITICAL(&s_mux);
+            s_ddH.seen(hh.orig, hh.seq);
+            portEXIT_CRITICAL(&s_mux);
+            sealFrame((uint8_t*)&hh, sizeof(hh), s_key);
+            radioEspNowBroadcast(&hh, sizeof(hh));
+            if (C.isBase && s_onHealth) s_onHealth(hh, now);
+        }
     }
 }
 
@@ -295,6 +401,12 @@ static void sinkTask(void*) {  // base only: hand summaries to the map outside t
     Frame f;
     for (;;) {
         if (xQueueReceive(s_sumQ, &f, portMAX_DELAY) != pdTRUE) continue;
+        if (f.len >= sizeof(PHeader) && f.buf[3] == PT_HEALTH) {
+            PHealth hh;
+            memcpy(&hh, f.buf, sizeof(hh));
+            if (s_onHealth) s_onHealth(hh, millis());
+            continue;
+        }
         PSummaryHead h;
         memcpy(&h, f.buf, sizeof(h));
         if (s_onSummary) s_onSummary(h, (const PEntry*)(f.buf + sizeof(h)), millis());
@@ -505,6 +617,68 @@ void nodeSetUnits(Units u) {
     saveLocal();
 }
 Units nodeUnits() { return s_units; }
+
+// ---------------- field-test features ----------------
+bool nodeCopyState(StateCache& out) {
+    portENTER_CRITICAL(&s_mux);
+    out = s_state;
+    portEXIT_CRITICAL(&s_mux);
+    return out.valid;
+}
+
+bool nodeStateFresh(uint32_t nowMs, uint32_t maxAgeMs) {
+    portENTER_CRITICAL(&s_mux);
+    bool f = s_state.valid && nowMs - s_state.rxMs < maxAgeMs;
+    portEXIT_CRITICAL(&s_mux);
+    return f;
+}
+
+void nodeSendState(const PState& s0) {
+    PState s = s0;
+    s.h = {kMagicP, kPVer, PT_STATE, s_key.id, s_id};
+    s.seq = ++s_stateSeqTx;
+    if (!s.ttl) s.ttl = kTtl;
+    sealFrame((uint8_t*)&s, sizeof(s), s_key);
+    radioEspNowBroadcast(&s, sizeof(s));
+    portENTER_CRITICAL(&s_mux);
+    s_state.valid = true;
+    s_state.rxMs = millis();
+    s_state.s = s;
+    s_lastAlertSeq = s.alertSeq;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void nodeSetFieldHooks(HealthSink onHealth, AlertSink onAlert, OutSink onOut) {
+    s_onHealth = onHealth;
+    s_onAlert = onAlert;
+    s_onOut = onOut;
+}
+
+void nodeSetOutInfo(int pin, uint8_t kind, bool activeLow) {
+    s_outPin = pin < 0 ? 0xff : (uint8_t)pin;
+    s_outKind = (uint8_t)((kind & 0x0f) | (activeLow ? 0x10 : 0));
+}
+
+void nodeSendOut(uint16_t target, int pin, uint8_t kind, bool activeLow, uint16_t mask) {
+    for (int i = 0; i < 3; i++) {  // single hop, best effort: repeat a little
+        sendCtrl(PC_OUT, target, pin < 0 ? 0xff : (uint8_t)pin, mask, (uint8_t)((kind & 0x0f) | (activeLow ? 0x10 : 0)));
+        delay(15);
+    }
+}
+
+int nodeBestRssi() {
+    Neighbor nb[kMaxNbr];
+    portENTER_CRITICAL(&s_mux);
+    memcpy(nb, s_nt.n, sizeof(nb));
+    portEXIT_CRITICAL(&s_mux);
+    int best = 0;
+    for (int i = 0; i < kMaxNbr; i++) {
+        if (!nb[i].used) continue;
+        int r = (int)lroundf(nb[i].rssi);
+        if (r < 0 && (best == 0 || r > best)) best = r;
+    }
+    return best;
+}
 
 }  // namespace perim
 }  // namespace csi

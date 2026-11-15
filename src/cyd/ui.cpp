@@ -16,8 +16,11 @@
 #include "engine.h"
 #include "perim_base.h"
 #include "node_ui.h"
+#include "tripwire_anim.h"
 #include "perimeter.h"
 #include "perim_node.h"
+#include "field_base.h"
+#include "ui_field.h"
 
 using namespace csi;
 
@@ -36,8 +39,8 @@ static uint16_t ramp(float r) {
     return r < 0.5f ? DIM : r < 1.0f ? DORANGE : r < 2.0f ? ORANGE : r < 4.0f ? rgb(255, 90, 16) : RED;
 }
 
-enum Screen { SCR_HUD, SCR_WAVE, SCR_MOTION, SCR_ZONES, SCR_SETUP, SCR_COUNT };
-static const char* kTabs[SCR_COUNT] = {"HUD", "WAVE", "MOTION", "ZONES", "SETUP"};
+enum Screen { SCR_HUD, SCR_WAVE, SCR_MOTION, SCR_ZONES, SCR_FIELD, SCR_SETUP, SCR_COUNT };
+static const char* kTabs[SCR_COUNT] = {"HUD", "WAVE", "MOTION", "ZONES", "FIELD", "SETUP"};
 static Screen s_scr = SCR_HUD;
 static bool s_full = true;  // full redraw pending
 static constexpr int kTabH = 24;
@@ -55,6 +58,9 @@ static char s_newName[kZoneNameLen];
 static const char* kNames[8] = {"COUCH", "DESK", "DOOR", "BED", "KITCHEN", "CHAIR", "TABLE", "HALL"};
 static constexpr int kMapX = 4, kMapY = kTabH + 20, kMapW = 228, kMapH = 240 - kTabH - 24;
 static uint32_t s_clrArmMs = 0;
+
+// copy of the base map (static: too big for the loop stack; shared by HUD, SLOTS and FIELD)
+perim::PerimMap s_pm;
 
 // setup / scan
 static bool s_scanOpen, s_slotsOpen = false;
@@ -389,7 +395,7 @@ static void drawSetup(const app::Snapshot& s) {
         tft.setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%s  auto pos. approx.  tap a row to cycle slot", perim::shapeName(app::perimShape()));
         tft.drawString(b, 6, kTabH + 22);
-        static perim::PerimMap pm;
+        perim::PerimMap& pm = s_pm;  // shared copy (static RAM is tight)
         if (app::perimActive()) app::perimCopy(pm);
         int rowi = 0;
         for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
@@ -489,7 +495,7 @@ static void touchSetup(int x, int y) {
         if (hit(x, y, 240, 214, 76, 24)) { s_slotsOpen = false; s_full = true; return; }
         if (hit(x, y, 4, 214, 90, 24)) { app::perimAutoLayout(); s_full = true; return; }
         if (app::perimActive()) {
-            static perim::PerimMap pm;
+            perim::PerimMap& pm = s_pm;
             app::perimCopy(pm);
             int rowi = 0, ns = pm.slotCount();
             for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
@@ -621,7 +627,7 @@ static void hudPalette() {
     for (int i = 0; i < 16; i++) s_hud.setPaletteColor(i, p[i][0], p[i][1], p[i][2]);
 }
 
-struct HudNode { int16_t x, y; uint16_t id; uint8_t kind; bool alive; uint16_t vbat; uint8_t hops; const char* label; };
+struct HudNode { int16_t x, y; uint16_t id; uint8_t kind; bool alive; uint16_t vbat; uint8_t hops; const char* label; bool lost; };
 struct HudLink { uint8_t a, b; float s; };
 struct Hud {
     HudNode n[perim::kMaxNodes];
@@ -634,9 +640,9 @@ struct Hud {
     float trX[perim::kTrailMax], trY[perim::kTrailMax];
     int trN = 0;
     bool perimeter = false;
+    int lost = 0;
 };
 static Hud s_h;
-static perim::PerimMap s_pm;  // copy of the base map (static: too big for the loop stack)
 enum HudPlace { HP_IDLE, HP_PICK, HP_MOVE };
 static HudPlace s_hp = HP_IDLE;
 static uint32_t s_lockMs = 0;
@@ -662,14 +668,15 @@ static void buildHud(const app::Snapshot& s) {
             if (!m.used) continue;
             idx[i] = h.nn;
             int16_t px = m.hadPos ? m.dx : m.x, py = m.hadPos ? m.dy : m.y;
-            h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0), m.lastMs && now - m.lastMs < 10000, m.vbat,
-                           m.hops, nullptr};
+            h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0),
+                           !m.lost && m.lastMs && now - m.lastMs < 10000, m.vbat, m.hops, nullptr};
+            if (m.lost) { h.lost++; h.n[h.nn - 1].lost = true; }
         }
         for (auto& L : s_pm.links) {
             if (!L.used) continue;
             int a = s_pm.findNode(L.a), b = s_pm.findNode(L.b);
             if (a < 0 || b < 0 || idx[a] < 0 || idx[b] < 0) continue;
-            float sc = L.score(now);
+            float sc = L.eff;  // tuned score (raw x sens / thr); raw when the link is untuned
             h.l[h.nl++] = {(uint8_t)idx[a], (uint8_t)idx[b], sc};
             if (sc > 1) h.hot++;
         }
@@ -902,6 +909,11 @@ static void drawHudMap() {
         else if (n.kind == 3) { s_hud.setColor(H_GREY2); s_hud.drawCircle(x, y, 4); }
         else { s_hud.setColor(n.alive ? H_LGREY : H_GREY2); s_hud.fillCircle(x, y, 3); }
         if (sel || (s_hp == HP_PICK && (t / 300) & 1)) { s_hud.setColor(H_AMBER); s_hud.drawRect(x - 7, y - 7, 15, 15); }
+        if (n.lost && ((t / 250) & 1)) {  // NODE LOST: blinking red X, never drawn as a quiet node
+            s_hud.setColor(H_RED);
+            s_hud.drawLine(x - 6, y - 6, x + 6, y + 6);
+            s_hud.drawLine(x - 6, y + 6, x + 6, y - 6);
+        }
         char lb[12];
         if (n.label) snprintf(lb, sizeof(lb), "%s", n.label);
         else if (n.kind == 3) snprintf(lb, sizeof(lb), "--");
@@ -972,9 +984,18 @@ static void drawHudPanel(const app::Snapshot& s) {
     snprintf(b, sizeof(b), "hot links %d", h.hot);
     tft.setTextColor(h.hot ? ORANGE : GREY, BG);
     tft.drawString(b, x, kHudY + 31);
+    app::FieldView fv;
+    if (h.perimeter) app::fieldView(fv);
+    else memset(&fv, 0, sizeof(fv));
     if (s.state == Presence::Calibrating) {
         snprintf(b, sizeof(b), "CALIBRATING %d%%", s.calibPct);
         tft.setTextColor(AMBER, BG);
+        tft.drawString(b, x, kHudY + 44);
+    } else if (h.perimeter) {
+        const char* mn = fv.walk ? "WALK TEST" : fv.learning ? "LEARNING.." : csi::field::armName(fv.eff);
+        tft.setTextColor(fv.walk || fv.learning ? AMBER : fv.eff == csi::field::ARM_ARMED ? RED
+                         : fv.eff == csi::field::ARM_QUIET ? ORANGE : GREY, BG);
+        snprintf(b, sizeof(b), "%-10s%s", mn, fv.schedMatch >= 0 && !fv.overrideOn ? " sched" : "      ");
         tft.drawString(b, x, kHudY + 44);
     }
     // contact block — also reflects grid cell hits so a lit grid is not shown as CLEAR
@@ -994,13 +1015,24 @@ static void drawHudPanel(const app::Snapshot& s) {
         tft.setTextDatum(textdatum_t::top_center);
         tft.drawString("CONTACT", x + w / 2 - 1, y + 2);
         tft.setFont(&fonts::Font0);
-        if (h.perimeter) snprintf(b, sizeof(b), "%s", h.trend > 0 ? "est. -> BASE" : h.trend < 0 ? "est. AWAY" : "est. on links");
+        if (h.perimeter && fv.eff == csi::field::ARM_DISARMED && !fv.walk) snprintf(b, sizeof(b), "disarmed: no alarm");
+        else if (h.perimeter) snprintf(b, sizeof(b), "%s", h.trend > 0 ? "est. -> BASE" : h.trend < 0 ? "est. AWAY" : "est. on links");
         else snprintf(b, sizeof(b), "sig %s", h.trend > 0 ? "CLOSING" : h.trend < 0 ? "OPENING" : "STEADY");
         tft.drawString(b, x + w / 2 - 1, y + 20);
         bool locked = millis() - s_lockMs >= 600;
         if (nMove) snprintf(b, sizeof(b), "%s x%.1f MOVE", locked ? "LOCK" : "ACQ.", h.strength);
         else snprintf(b, sizeof(b), "%s x%.1f", locked ? "LOCK" : "ACQ.", h.strength);
         tft.drawString(b, x + w / 2 - 1, y + 31);
+    } else if (h.lost) {  // a silent node is never shown as CLEAR
+        bool blink = (millis() / 300) & 1;
+        tft.fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
+        tft.setFont(&fonts::Font2);
+        tft.setTextColor(WHITE);
+        tft.setTextDatum(textdatum_t::top_center);
+        tft.drawString("NODE LOST", x + w / 2 - 1, y + 2);
+        tft.setFont(&fonts::Font0);
+        snprintf(b, sizeof(b), "%d silent > %us", h.lost, (unsigned)(perim::kLostMs / 1000));
+        tft.drawString(b, x + w / 2 - 1, y + 22);
     } else if (nMove || h.hot) {
         bool blink = (millis() / 220) & 1;
         tft.fillRect(x, y, w - 2, 44, blink ? ORANGE : DORANGE);
@@ -1162,6 +1194,12 @@ static void splashContent() {
 
 // boot / about screen with a scanline sweep: each 6 px band is revealed under an orange line
 void splash() {
+    static bool booted = false;
+    if (!booted) {  // first call (boot): 1-bit animated wordmark, then the colour card
+        booted = true;
+        tft.setBrightness(255);
+        retroBootSplash(csi::trip::kBootSplashMs + 400);
+    }
     tft.fillScreen(BG);
     for (int y = 0; y < 240; y += 6) {
         tft.fillRect(0, y, 320, 6, BG);
@@ -1205,6 +1243,7 @@ void loop() {
     static bool wasDown = false;
     app::Snapshot s;
     app::engineSnapshot(s);
+    app::fieldLoop();  // queued output config (PC_OUT / web) applied off the WiFi task
 
     // A CYD that is a perimeter follower (or still electing) shows the 1-bit node screen.
     if (s.mode == MODE_PERIMETER && app::perimActive() && !app::perimIsMaster()) {
@@ -1215,6 +1254,12 @@ void loop() {
 
     int tx, ty;
     bool down = boardTouch(tx, ty);
+    if (fieldUiFullscreen()) {  // daylight test mode owns the panel
+        fieldUiFullscreenLoop(down && !wasDown, tx, ty);
+        wasDown = down;
+        if (!fieldUiFullscreen()) s_full = true;
+        else return;
+    }
     if (down && !wasDown) {
         if (ty < kTabH) {
             int t = tx / (320 / SCR_COUNT);
@@ -1226,6 +1271,7 @@ void loop() {
             s_full = true;
         } else if (s_scr == SCR_HUD) touchHud(tx, ty);
         else if (s_scr == SCR_ZONES) touchZones(tx, ty, s);
+        else if (s_scr == SCR_FIELD) { if (fieldUiTouch(tx, ty)) s_full = true; }
         else if (s_scr == SCR_SETUP) touchSetup(tx, ty);
     }
     wasDown = down;
@@ -1241,7 +1287,13 @@ void loop() {
         BitFb& f = retroFb();
         static bool wasContact = false;
         static uint32_t contactSince = 0;
-        bool contact = s_h.contact;
+        static uint32_t critterSeed = 0;
+        app::FieldView fv;
+        app::fieldView(fv);
+        // The full stick-figure / critter alert only plays for a real alarm (ARMED) or a
+        // walk-test trip; DISARMED / QUIET keep the calm retro map.
+        bool contact = s_h.contact && (fv.alarm || (fv.walk && fv.lastTripAgeMs < 4000));
+        if (contact && !wasContact) critterSeed = esp_random() | 1;
         if (contact && !wasContact) contactSince = millis();
         bool lost = !contact && wasContact;
         if (lost) retroCapture();
@@ -1249,7 +1301,7 @@ void loop() {
 
         if (contact) {
             // Same stick-figure / alert-word sequence as a follower CYD node.
-            retroTripSeq(millis() - contactSince);
+            retroTripSeqMix(millis() - contactSince, critterSeed);
             fbFill(f, 0, 0, 160, 12, false);
             fbText(f, 2, 2, "JMSCNC  PERIMETER", 1, true);
             fbHLine(f, 0, 160, 11);
@@ -1338,6 +1390,7 @@ void loop() {
             case SCR_WAVE: drawWave(s); break;
             case SCR_MOTION: drawMotion(s); break;
             case SCR_ZONES: drawZones(s); break;
+            case SCR_FIELD: fieldUiDraw(s_full); break;
             case SCR_SETUP: drawSetup(s); break;
             default: break;
         }

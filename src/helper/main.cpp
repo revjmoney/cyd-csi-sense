@@ -25,6 +25,8 @@
 #include "app_config.h"
 #include "csi_dsp.h"
 #include "csi_radio.h"
+#include "field.h"
+#include "out_gpio.h"
 #include "perim_node.h"
 #include "proto.h"
 #include "sensing.h"
@@ -262,6 +264,29 @@ static void printStatus() {
                   (unsigned)s_cfgRx, ap, cyd);
 }
 
+// ---- field outputs on bare nodes (buzzer / piezo / relay on one GPIO) ----
+// PC_OUT arrives on the WiFi task: queue it, apply it from loop() (NVS writes off the WiFi task).
+static volatile bool s_outPending = false;
+static csi::field::OutCfg s_outNew;
+static volatile uint32_t s_ledFlashUntil = 0;
+static void onOutCmd(int pin, uint8_t kind, bool low, uint16_t mask) {
+    s_outNew.pin = (int8_t)pin;
+    s_outNew.kind = (csi::field::OutKind)kind;
+    s_outNew.activeLow = low;
+    s_outNew.mask = mask;
+    s_outPending = true;
+}
+static void onAlertCmd(uint8_t k, const perim::PState&) {
+    csi::field::outFire((csi::field::AlertKind)k);
+    if (k == csi::field::AK_WALK || k == csi::field::AK_TEST) s_ledFlashUntil = millis() + 400;  // walk-test flash
+}
+static void applyOut(const csi::field::OutCfg& c) {
+    if (!csi::field::outSetConfig(c)) Serial.printf("[out] rejected: %s\n", csi::field::outLastError());
+    csi::field::OutCfg a = csi::field::outConfig();
+    perim::nodeSetOutInfo(a.pin, a.kind, a.activeLow);
+    Serial.printf("[out] GPIO %d %s%s mask=%04x\n", a.pin, csi::field::outKindName(a.kind), a.activeLow ? " (active low)" : "", a.mask);
+}
+
 static void handleSerial() {
     static char line[64];
     static int n = 0;
@@ -284,7 +309,38 @@ static void handleSerial() {
         else if (!strcmp(line, "units m")) perim::nodeSetUnits(perim::UNIT_M);
         else if (!strcmp(line, "units ft")) perim::nodeSetUnits(perim::UNIT_FT);
         else if (sscanf(line, "orient %d", &v) == 1) perim::nodeSetOrient((float)v);
-        else Serial.println("commands: status | mode 0|1|2|3 | rebase | tx <hz> | ping <hz> | chan <1-13> | csv on|off | units m|ft | orient <deg> | factory");
+        else if (!strncmp(line, "out ", 4) && s_perim) {
+            int pin = -1;
+            char kind[12] = "buzzer", low[8] = "";
+            int nf = sscanf(line + 4, "%d %11s %7s", &pin, kind, low);
+            if (nf >= 1) {
+                csi::field::OutCfg c;
+                c.pin = (int8_t)pin;
+                c.kind = pin < 0 ? csi::field::OUT_OFF : csi::field::outKindFromName(kind);
+                c.activeLow = !strcmp(low, "low");
+                c.mask = csi::field::defaultMask(c.kind);
+                applyOut(c);
+            }
+        } else if (!strncmp(line, "chirp", 5) && s_perim) {
+            const char* k = line[5] == ' ' ? line + 6 : "test";
+            csi::field::AlertKind ak = csi::field::alertFromName(k);
+            if (ak != csi::field::AK_NONE) csi::field::outFire(ak);
+        } else if (!strncmp(line, "vbat ", 5)) {
+            int pin = -1;
+            float div = 2.0f;
+            if (sscanf(line + 5, "%d %f", &pin, &div) >= 1) {
+                Preferences pr;
+                pr.begin("perimnode", false);
+                pr.putChar("vbp", (int8_t)pin);
+                pr.putFloat("vbd", div);
+                pr.end();
+                Serial.printf("[node] battery ADC GPIO %d divider %.2f saved, restarting\n", pin, div);
+                delay(100);
+                ESP.restart();
+            }
+        }
+        else Serial.println("commands: status | mode 0|1|2|3 | rebase | tx <hz> | ping <hz> | chan <1-13> | csv on|off | units m|ft | orient <deg> | "
+                            "out <pin|-1> <buzzer|piezo|relay> [low] | chirp <intruder|walk|lost|arm|test..> | vbat <pin|-1> <divider> | factory");
     }
 }
 
@@ -317,6 +373,8 @@ void setup() {
                 nc.nodeNum = pr.getUChar("num", 0);
                 nc.joinSeq = pr.getUInt("join", 0);
                 nc.displayOn = pr.getUChar("disp", 1) != 0;
+                nc.vbatPin = pr.getChar("vbp", (int8_t)nc.vbatPin);  // serial "vbat" override
+                nc.vbatDivider = pr.getFloat("vbd", nc.vbatDivider);
                 pr.end();
             }
         }
@@ -334,6 +392,12 @@ void setup() {
             pr.end();
         };
         perim::nodeBegin(nc, nullptr, nullptr, onEspNow, nullptr, disp, ident);
+        csi::field::outBegin(false);
+        {
+            csi::field::OutCfg a = csi::field::outConfig();
+            perim::nodeSetOutInfo(a.pin, a.kind, a.activeLow);
+        }
+        perim::nodeSetFieldHooks(nullptr, onAlertCmd, onOutCmd);
         printStatus();
         return;
     }
@@ -353,7 +417,13 @@ void loop() {
         if (!CFG_PERIM_LOW_POWER) {
             bool alone = perim::nodeStats().neighbors == 0;
             uint32_t ph = millis() % (alone ? 400 : 2000);
-            digitalWrite(kLedPin, ph < (alone ? 200 : 60));
+            bool flash = (int32_t)(s_ledFlashUntil - millis()) > 0;
+            digitalWrite(kLedPin, flash || ph < (alone ? 200 : 60));
+        }
+        if (s_outPending) {
+            s_outPending = false;
+            csi::field::OutCfg c = s_outNew;
+            applyOut(c);
         }
     }
     static uint32_t lastStat = 0;
