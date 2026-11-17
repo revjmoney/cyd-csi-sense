@@ -183,8 +183,43 @@ static void testZones() {
     CHECK(classifyZone(m, far).zone == -1);
 }
 
+static void testNoSignal() {
+    static LinkTracker links[kNumLinks];
+    PresenceEngine p;Thresholds thresholds;
+    p.begin(0,30000);
+    for(uint32_t now=100;now<90000;now+=100) {
+        for(auto& link:links)link.tick(nullptr,now);
+        const auto& state=p.update(links,thresholds,now);
+        CHECK(state.state==Presence::NoSignal);
+        CHECK(state.calibPercent==0 && !state.contact);
+    }
+    CHECK(!strcmp(presenceName(p.out().state),"NO SIGNAL"));
+    uint32_t now=90000;
+    for(int i=0;i<400;i++,now+=100) {
+        Bin b={};b.count=10;b.rssi=-50;
+        for(int k=0;k<kBands;k++)b.band[k]=1.f;
+        links[0].tick(&b,now);p.update(links,thresholds,now);
+    }
+    CHECK(p.out().state==Presence::Empty);
+    for(int i=0;i<40;i++,now+=100) {
+        for(auto& link:links)link.tick(nullptr,now);
+        p.update(links,thresholds,now);
+    }
+    CHECK(p.out().state==Presence::NoSignal && !p.out().contact);
+    for(auto& link:links)link.reset();
+    p.begin(0,30000);
+    for(uint32_t t=100;t<=35000;t+=100){
+        Bin b={};b.count=10;b.rssi=-50;for(int k=0;k<kBands;k++)b.band[k]=1.f;
+        links[0].tick(t>=12000 && t<15000?nullptr:&b,t);
+        p.update(links,thresholds,t);
+    }
+    CHECK(p.out().state==Presence::Empty); // brief dropouts must not restart the whole 30 s window
+    printf("no signal: idle CSI cannot loop through fake calibration or report empty\n");
+}
+
 int main() {
     srand(1);
+    testNoSignal();
     testPhaseInvariance();
     testHampel();
     testFftBreathing();

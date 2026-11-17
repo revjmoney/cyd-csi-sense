@@ -28,6 +28,17 @@ constexpr int kPingHzMin = 10, kPingHzMax = 100;
 constexpr bool txHzValid(int hz) { return hz >= kTxHzMin && hz <= kTxHzMax; }
 constexpr bool pingHzValid(int hz) { return hz >= kPingHzMin && hz <= kPingHzMax; }
 
+// Runtime credentials are stored separately so existing sensing settings migrate unchanged.
+struct Credentials {
+    char wifiSsid[33], wifiPass[65], hotspotSsid[33], hotspotPass[65];
+    char apPass[65], group[65];
+    bool setupDone;
+};
+void credentialsDefaults(Credentials& c);
+const Credentials& credentials();
+bool credentialsSave(const Credentials& c);
+const char* credentialsProblem(const Credentials& c);
+
 void settingsDefaults(Settings& s);
 void settingsLoad(Settings& s);
 void settingsSave(const Settings& s);

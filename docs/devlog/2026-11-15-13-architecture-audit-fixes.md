@@ -79,7 +79,5 @@ Heap on a master CYD (allocated once):
 ## Still to do
 
 - Run it on hardware, using `docs/FIELD_TEST.md`.
-- Other functions are still above CCN 30 but were outside this round: `ui::touchSetup` 65, `perim::onEspNow` 62,
-  `ui::buildHud` 54, `PerimMap::update` 54, `engineSerialCommand` 53.
-- `ui.cpp` and `web_field.cpp` still include `perim_node.h`, which pulls in Arduino and ESP-NOW. Only `engine.h`
-  was slimmed in this round.
+- Completed on 16 November: the five remaining function splits and removal of Arduino/ESP-NOW
+  includes from the public node interface. See [entry 14](2026-11-16-14-runtime-refactor.md).

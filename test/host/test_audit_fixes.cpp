@@ -17,6 +17,7 @@
 #include "map_morph.h"
 #include "perim_geom.h"
 #include "perimeter.h"
+#include "perim_node.h"  // Public node API must compile on the host without Arduino/ESP-NOW.
 #include "settings.h"
 #include "../../src/cyd/field_base.h"  // ReplayGeom only (no Arduino in this header)
 
@@ -253,7 +254,22 @@ static void testMeshElection() {
     printf("mesh: relayed identities converge; remote assignments authenticated\n");
 }
 
+static void testCredentialValidation() {
+    Credentials c={};
+    strcpy(c.apPass,"csisense");strcpy(c.group,"change-me-jmscnc");
+    CHECK(credentialsProblem(c)==nullptr);
+    strcpy(c.wifiPass,"short"); CHECK(credentialsProblem(c)!=nullptr);
+    strcpy(c.wifiPass,"12345678"); CHECK(credentialsProblem(c)==nullptr);
+    memset(c.wifiSsid,'x',sizeof(c.wifiSsid)); CHECK(credentialsProblem(c)!=nullptr);
+    c.wifiSsid[32]=0; CHECK(credentialsProblem(c)==nullptr);
+    memset(c.group,'x',sizeof(c.group)); CHECK(credentialsProblem(c)!=nullptr);
+    c.group[64]=0; CHECK(credentialsProblem(c)==nullptr);
+    c.apPass[0]=0; CHECK(credentialsProblem(c)!=nullptr);
+    printf("credentials: defaults, limits, unterminated inputs and required passphrases checked\n");
+}
+
 int main() {
+    testCredentialValidation();
     testMeshElection();
     testTuneCap();
     testWizardPairs();

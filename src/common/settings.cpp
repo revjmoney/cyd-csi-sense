@@ -16,6 +16,41 @@ namespace csi {
 static const char* kNs = "csisense";
 static constexpr uint32_t kSettingsVer = 2;
 
+static Credentials s_credentials = {};
+static bool s_credentialsLoaded = false;
+void credentialsDefaults(Credentials& c) {
+    memset(&c,0,sizeof(c));
+    snprintf(c.wifiSsid, sizeof(c.wifiSsid), "%s", CFG_WIFI_SSID);
+    snprintf(c.wifiPass, sizeof(c.wifiPass), "%s", CFG_WIFI_PASS);
+    snprintf(c.hotspotSsid, sizeof(c.hotspotSsid), "%s", CFG_HOTSPOT_SSID);
+    snprintf(c.hotspotPass, sizeof(c.hotspotPass), "%s", CFG_HOTSPOT_PASS);
+    snprintf(c.apPass, sizeof(c.apPass), "%s", CFG_STANDALONE_AP_PASS);
+    snprintf(c.group, sizeof(c.group), "%s", CFG_PERIM_GROUP);
+}
+const Credentials& credentials() {
+    if (!s_credentialsLoaded) {
+        credentialsDefaults(s_credentials);
+        Preferences p;
+        if (p.begin("sense-secrets", true)) {
+            Credentials saved;
+            if (p.getBytesLength("data") == sizeof(saved) && p.getBytes("data", &saved, sizeof(saved)) == sizeof(saved)
+                && !credentialsProblem(saved)) s_credentials = saved;
+            p.end();
+        }
+        s_credentialsLoaded = true;
+    }
+    return s_credentials;
+}
+bool credentialsSave(const Credentials& c) {
+    if (credentialsProblem(c)) return false;
+    Preferences p;
+    if (!p.begin("sense-secrets",false)) return false;
+    bool ok=p.putBytes("data",&c,sizeof(c))==sizeof(c);
+    p.end();
+    if(ok) { s_credentials=c; s_credentialsLoaded=true; }
+    return ok;
+}
+
 bool macIsZero(const uint8_t* m) {
     for (int i = 0; i < 6; i++) if (m[i]) return false;
     return true;

@@ -17,10 +17,12 @@ namespace ui {
 void nodeUiBegin();
 void nodeUiSetEnabled(bool on);  // backlight / display off
 bool nodeUiEnabled();
+void nodeUiDisplayTest(bool color);
 void nodeUiLoop();  // follower CYD: full-screen node display, always moving
 
 // Master retro theme: draw a 1-bit HUD (or setup) frame, optional CRT transition.
 enum RetroScreen { RETRO_HUD, RETRO_SETUP };
+void retroRelease(); // reset unused retro frame state when color mode resumes
 void retroCapture();                  // snapshot the current 1-bit frame as transition "from"
 void retroPresent(csi::bitbit::BitTrans tr);  // start a transition into the next drawn frame
 bool retroBusy();                     // a transition is still running

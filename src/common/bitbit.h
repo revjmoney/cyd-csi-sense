@@ -27,6 +27,8 @@ constexpr size_t fbBytes(int w, int h) { return (size_t)fbStride(w) * (size_t)h;
 
 void fbInit(BitFb& f, uint8_t* p, int w, int h);
 void fbClear(BitFb& f, bool on = false);
+// Expand one packed row into two RGB565 rows at 2x scale, without a full-screen sprite.
+bool fbExpandRow2x(const BitFb& f, int y, uint16_t on, uint16_t off, uint16_t* out, size_t pixels);
 void fbSet(BitFb& f, int x, int y, bool on = true);
 bool fbGet(const BitFb& f, int x, int y);
 void fbFill(BitFb& f, int x, int y, int w, int h, bool on = true);

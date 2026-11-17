@@ -116,9 +116,9 @@ def cmd_plot(a):
         ax.grid(True, lw=0.3)
     ax = axes[-1]
     if status:
-        st = {"CALIBRATING": 0, "EMPTY": 1, "STILL": 2, "MOVING": 3}
+        st = {"NO SIGNAL": 0, "CALIBRATING": 1, "EMPTY": 2, "STILL": 3, "MOVING": 4}
         ax.step([s[0] - t0 for s in status], [st.get(s[1], 0) for s in status], color="#FFB800", where="post")
-        ax.set_yticks(range(4))
+        ax.set_yticks(range(len(st)))
         ax.set_yticklabels(list(st))
         bpm = [(s[0] - t0, s[3]) for s in status if s[3] > 0]
         if bpm:

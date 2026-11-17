@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "perim_base.h"
 
 #include <Arduino.h>
@@ -9,6 +10,7 @@
 #include <esp_wifi.h>
 
 #include "app_config.h"
+#include "settings.h"
 #include "perim_node.h"
 #include "out_gpio.h"
 
@@ -16,12 +18,18 @@ using namespace csi;
 using namespace csi::perim;
 
 namespace app {
+static PerimMap s_viewMap;
+static MapMorph s_viewMorph;
+PerimMap& perimViewMap(){return s_viewMap;}
+MapMorph& perimViewMorph(){return s_viewMorph;}
+
 
 static PerimMap* s_map;  // heap (~12 KB)
 static MapMorph* s_disp;  // heap: on-screen node glide (display state, kept beside the map)
 static SemaphoreHandle_t s_mux;
 static bool s_active = false;
 static bool s_master = false;
+static bool s_hasDisplay = false;
 static uint16_t s_self;
 static uint32_t s_group;
 static LayoutShape s_shape = SHAPE_AUTO;
@@ -83,7 +91,7 @@ static void loadTunes() {
     if (!pr.begin("perimtune", true)) return;
     // heap scratch: kMaxTunes x 8 B = 1 KB is too much for the callers' stacks. Older blobs
     // (48 records) are smaller than the buffer and load unchanged.
-    TuneRec* t = (TuneRec*)malloc(sizeof(TuneRec) * kMaxTunes);
+    TuneRec* t = runtime::makeArray<TuneRec>(runtime::Memory::Tunes,kMaxTunes);
     if (!t) { pr.end(); Serial.println("[cyd] tunes: no RAM to load"); return; }
     size_t len = pr.getBytes("t", t, sizeof(TuneRec) * kMaxTunes);
     pr.end();
@@ -91,7 +99,7 @@ static void loadTunes() {
         int n = (int)(len / sizeof(TuneRec));
         for (int i = 0; i < n; i++) s_map->setTune(t[i].a, t[i].b, t[i].sens20 / 20.f, t[i].thr20 / 20.f, t[i].clearMs);
     }
-    free(t);
+    runtime::release(runtime::Memory::Tunes,t);
 }
 
 static void saveUi() {
@@ -103,7 +111,7 @@ static void saveUi() {
     pr.end();
 }
 
-static void loadUi() {
+void perimLoadUi() {
     Preferences pr;
     if (!pr.begin("cydui", true)) return;
     s_theme = pr.getUChar("theme", 0) ? THEME_RETRO : THEME_COLOR;
@@ -267,7 +275,7 @@ static void mapTask(void*) {
         if (!s_master) continue;
         uint32_t now = millis();
         xSemaphoreTake(s_mux, portMAX_DELAY);
-        s_map->touchNode(s_self, 0, 0, PF_BASE | PF_HAS_DISPLAY | (s_dispAll ? PF_DISP_ON : 0), now,
+        s_map->touchNode(s_self, 0, 0, PF_BASE | (s_hasDisplay ? PF_HAS_DISPLAY : 0) | (s_dispAll ? PF_DISP_ON : 0), now,
                          nodeNumber(), nodeJoinSeq());
         s_map->update(now);
         s_disp->tick(*s_map, now);  // same clock and place as the old in-map tickMorph
@@ -315,16 +323,18 @@ static void mapTask(void*) {
 }
 
 void perimBegin() {
-    s_map = new PerimMap;
-    s_disp = new MapMorph;
+    s_map = runtime::make<PerimMap>(runtime::Memory::MeshMap);
+    s_disp = runtime::make<MapMorph>(runtime::Memory::MeshMorph);
+    if(!s_map || !s_disp){Serial.println("# resource fault: map unavailable");return;}
     s_disp->attach(*s_map);  // the map reports logical moves; s_disp owns the on-screen glide
-    s_mux = xSemaphoreCreateMutex();
+    s_mux = static_cast<SemaphoreHandle_t>(runtime::createMutex(runtime::Mutex::Map));
+    if(!s_mux){Serial.println("# resource fault: map mutex unavailable");return;}
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     s_self = nodeIdFromMac(mac);
     s_map->reset(s_self);
     s_disp->clear();
-    loadUi();
+    perimLoadUi();
     loadLayout();
     loadTunes();
     uint8_t num = 0;
@@ -336,21 +346,32 @@ void perimBegin() {
     nc.beaconHz = CFG_PERIM_BEACON_HZ;
     nc.lowPower = false;
     nc.kSigma = CFG_PERIM_K;
-    nc.group = CFG_PERIM_GROUP;
+    nc.group = credentials().group;
     nc.nodeNum = num;
     nc.joinSeq = js;
+#ifdef CSI_ROLE_CYD
     nc.hasDisplay = true;
+#else
+    nc.hasDisplay = false;
+    nc.lowPower = CFG_PERIM_LOW_POWER;
+    nc.vbatPin = CFG_NODE_VBAT_PIN;
+    nc.vbatDivider = CFG_NODE_VBAT_DIVIDER;
+#endif
+    s_hasDisplay=nc.hasDisplay;
     nc.displayOn = s_dispAll;
     nodeSetFieldHooks(onHealth, onAlert, onOut);
-    csi::field::outBegin(true);
+    csi::field::outBegin(nc.hasDisplay);
     {
         csi::field::OutCfg oc = csi::field::outConfig();
         nodeSetOutInfo(oc.pin, (uint8_t)oc.kind, oc.activeLow);
     }
     if (s_fieldHooks.begin) s_fieldHooks.begin();
     nodeBegin(nc, onSummary, onBeacon, nullptr, onRole, onDisp, onIdent);
+    if(!runtime::taskRunning(runtime::Task::MeshCsi) || !runtime::taskRunning(runtime::Task::Beacon) ||
+       !runtime::taskRunning(runtime::Task::Relay) || !runtime::taskRunning(runtime::Task::Sink) ||
+       !runtime::taskRunning(runtime::Task::Election))return;
     s_group = nodeStats().group;
-    xTaskCreatePinnedToCore(mapTask, "pmap", 4096, nullptr, 4, nullptr, 1);
+    runtime::startTask(runtime::Task::Map,mapTask);
     s_active = true;
 }
 

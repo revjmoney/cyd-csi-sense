@@ -6,9 +6,12 @@
 // device): pure black #000000, orange frames #FF8C00, light grey text #C8C8C8, red #FF2020 for
 // alerts / highlights / lock. Signals use an orange -> red ramp, grey when quiet.
 // The UI is capped at 25 fps and runs at the lowest priority, so CSI processing never starves.
+#include "runtime.h"
 #include "ui.h"
+#include "setup_wizard.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <math.h>
 #include <string.h>
 
@@ -33,7 +36,7 @@ static constexpr uint16_t BG = 0x0000, PANEL = rgb(20, 20, 20), ORANGE = rgb(255
                           RED = rgb(255, 32, 32), DKRED = rgb(110, 8, 8), WHITE = rgb(240, 240, 240);
 // frames / titles / buttons are orange; the old names map onto the new palette
 static constexpr uint16_t AMBER = ORANGE, GOLD = ORANGE;
-static constexpr int kFrameMs = 40;  // 25 fps cap for every screen
+static constexpr int kFrameMs = runtime::kDisplayFrameMs;  // 25 fps cap for every screen
 // signal ramp: grey (quiet) -> dark orange -> orange -> orange-red -> red; r = value / threshold
 static uint16_t ramp(float r) {
     return r < 0.5f ? DIM : r < 1.0f ? DORANGE : r < 2.0f ? ORANGE : r < 4.0f ? rgb(255, 90, 16) : RED;
@@ -47,6 +50,8 @@ static constexpr int kTabH = 24;
 
 static lgfx::LGFX_Sprite s_wf(&tft);
 static constexpr int kWfX = 56, kWfY = kTabH + 18, kWfW = 260, kWfH = 196;
+static constexpr int kWfCols=kSubcarriers,kWfRows=kWfH/2;
+static_assert(kWfW==kWfCols*5 && kWfH==kWfRows*2,"wave sample expansion must preserve the original pixels");
 static int s_wfLink = LINK_ROUTER_CYD;
 static uint32_t s_wfSeq = 0;
 
@@ -60,8 +65,8 @@ static constexpr int kMapX = 4, kMapY = kTabH + 20, kMapW = 228, kMapH = 240 - k
 static uint32_t s_clrArmMs = 0;
 
 // copy of the base map (static: too big for the loop stack; shared by HUD, SLOTS and FIELD)
-perim::PerimMap s_pm;
-static perim::MapMorph* s_pmDisp;  // heap: on-screen node glide for the HUD (copied with s_pm)
+perim::PerimMap& s_pm=app::perimViewMap();
+static perim::MapMorph* s_pmDisp=&app::perimViewMorph();  // heap: on-screen node glide for the HUD (copied with s_pm)
 
 // setup / scan
 static bool s_scanOpen, s_slotsOpen = false;
@@ -70,21 +75,21 @@ static int s_apN = 0;
 
 // ---------- helpers ----------
 static void wordmark(int x, int y, float size) {
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(AMBER);
-    tft.setFont(&fonts::Font0);
-    tft.setTextSize(size);
-    tft.drawString("JMSCNC", x, y);
-    tft.setTextSize(1);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(AMBER);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextSize(size);
+    uiSurface().drawString("JMSCNC", x, y);
+    uiSurface().setTextSize(1);
 }
 
 static void button(int x, int y, int w, int h, const char* label, uint16_t fg = AMBER, bool on = false) {
-    tft.fillRoundRect(x, y, w, h, 3, on ? fg : BG);
-    tft.drawRoundRect(x, y, w, h, 3, fg);
-    tft.setTextColor(on ? BG : (fg == ORANGE ? TEXT : fg));
-    tft.setTextDatum(textdatum_t::middle_center);
-    tft.setFont(&fonts::Font2);
-    tft.drawString(label, x + w / 2, y + h / 2 + 1);
+    uiSurface().fillRoundRect(x, y, w, h, 3, on ? fg : BG);
+    uiSurface().drawRoundRect(x, y, w, h, 3, fg);
+    uiSurface().setTextColor(on ? BG : (fg == ORANGE ? TEXT : fg));
+    uiSurface().setTextDatum(textdatum_t::middle_center);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().drawString(label, x + w / 2, y + h / 2 + 1);
 }
 
 static bool hit(int tx, int ty, int x, int y, int w, int h) { return tx >= x && tx < x + w && ty >= y && ty < y + h; }
@@ -93,12 +98,12 @@ static void tabs() {
     int w = 320 / SCR_COUNT;
     for (int i = 0; i < SCR_COUNT; i++) {
         bool on = i == s_scr;
-        tft.fillRect(i * w, 0, w - 1, kTabH, on ? ORANGE : BG);
-        if (!on) tft.drawRect(i * w, 0, w - 1, kTabH, DORANGE);
-        tft.setTextColor(on ? BG : TEXT);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.setFont(&fonts::Font2);
-        tft.drawString(kTabs[i], i * w + w / 2, kTabH / 2 + 1);
+        uiSurface().fillRect(i * w, 0, w - 1, kTabH, on ? ORANGE : BG);
+        if (!on) uiSurface().drawRect(i * w, 0, w - 1, kTabH, DORANGE);
+        uiSurface().setTextColor(on ? BG : TEXT);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().drawString(kTabs[i], i * w + w / 2, kTabH / 2 + 1);
     }
 }
 
@@ -118,16 +123,16 @@ static const char* trendName(int t) { return t > 0 ? "CLOSING" : t < 0 ? "OPENIN
 static bool contactStrip(const app::Snapshot& s) {
     if (!s.contact) return false;
     bool blink = (millis() / 300) & 1;
-    tft.fillRect(0, kTabH, 320, 16, blink || s.contactAgeMs > 3000 ? RED : rgb(140, 20, 15));
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(WHITE);
-    tft.setTextDatum(textdatum_t::middle_left);
+    uiSurface().fillRect(0, kTabH, 320, 16, blink || s.contactAgeMs > 3000 ? RED : rgb(140, 20, 15));
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(boardUiMonochrome() ? BG : WHITE);
+    uiSurface().setTextDatum(textdatum_t::middle_left);
     char b[64];
     snprintf(b, sizeof(b), "CONTACT  sig %s %s", trendName(s.trend), s.trend > 0 ? "^" : s.trend < 0 ? "v" : "-");
-    tft.drawString(b, 4, kTabH + 8);
-    tft.setTextDatum(textdatum_t::middle_right);
+    uiSurface().drawString(b, 4, kTabH + 8);
+    uiSurface().setTextDatum(textdatum_t::middle_right);
     snprintf(b, sizeof(b), "%s x%.1f", s.contactLink >= 0 ? linkLabel(s.contactLink, s.mode) : "--", s.strength);
-    tft.drawString(b, 316, kTabH + 8);
+    uiSurface().drawString(b, 316, kTabH + 8);
     return true;
 }
 
@@ -135,17 +140,17 @@ static void statusLine(const app::Snapshot& s) {
     static bool wasContact = false;
     if (contactStrip(s)) { wasContact = true; return; }
     if (wasContact) { wasContact = false; s_full = true; }
-    tft.fillRect(0, kTabH, 320, 16, BG);
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(DIM, BG);
+    uiSurface().fillRect(0, kTabH, 320, 16, BG);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(DIM, BG);
     char b[80];
     snprintf(b, sizeof(b), "%s ch%u %s%s%s", modeName(s.mode), s.channel, s.helperSeen ? "HLP ok" : "HLP --",
              s.hunting ? " HUNT" : "", s.joined ? " NET" : s.softAp ? " AP" : "");
-    tft.drawString(b, 4, kTabH + 4);
-    tft.setTextColor(stateColor(s.state), BG);
-    tft.setTextDatum(textdatum_t::top_right);
-    tft.drawString(presenceName(s.state), 316, kTabH + 4);
+    uiSurface().drawString(b, 4, kTabH + 4);
+    uiSurface().setTextColor(stateColor(s.state), BG);
+    uiSurface().setTextDatum(textdatum_t::top_right);
+    uiSurface().drawString(presenceName(s.state), 316, kTabH + 4);
 }
 
 // ---------- WAVE ----------
@@ -178,138 +183,145 @@ static int heat(int i, float a) {
 
 static void drawWave(const app::Snapshot& s) {
     if (s_full) {
-        tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
+        uiSurface().fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
         if (s_wf.getBuffer()) s_wf.fillScreen(0);
         s_wfMeanOk = false;
-        tft.drawRect(kWfX - 1, kWfY - 1, kWfW + 2, kWfH + 2, DORANGE);
-        tft.setFont(&fonts::Font0);
-        tft.setTextColor(DIM, BG);
-        tft.setTextDatum(textdatum_t::top_left);
-        tft.drawString("-26", kWfX, 232);
-        tft.drawString("+26", kWfX + kWfW - 18, 232);
-        tft.drawString("subcarrier", kWfX + 100, 232);
+        uiSurface().drawRect(kWfX - 1, kWfY - 1, kWfW + 2, kWfH + 2, DORANGE);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().setTextColor(DIM, BG);
+        uiSurface().setTextDatum(textdatum_t::top_left);
+        uiSurface().drawString("-26", kWfX, 232);
+        uiSurface().drawString("+26", kWfX + kWfW - 18, 232);
+        uiSurface().drawString("subcarrier", kWfX + 100, 232);
     }
     // side panel: selected link stats
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(AMBER, BG);
-    tft.fillRect(0, kWfY, kWfX - 2, 120, BG);
-    tft.drawString(linkLabel(s_wfLink, s.mode), 2, kWfY);
-    tft.setTextColor(s.fresh[s_wfLink] ? TEXT : RED, BG);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(AMBER, BG);
+    uiSurface().fillRect(0, kWfY, kWfX - 2, 120, BG);
+    uiSurface().drawString(linkLabel(s_wfLink, s.mode), 2, kWfY);
+    uiSurface().setTextColor(s.fresh[s_wfLink] ? TEXT : RED, BG);
     char b[24];
     snprintf(b, sizeof(b), "%.0f/s", s.rate[s_wfLink]);
-    tft.drawString(b, 2, kWfY + 14);
+    uiSurface().drawString(b, 2, kWfY + 14);
     snprintf(b, sizeof(b), "%.0fdBm", s.rssi[s_wfLink]);
-    tft.drawString(b, 2, kWfY + 26);
-    tft.setTextColor(DIM, BG);
-    tft.drawString("tap to", 2, kWfY + 50);
-    tft.drawString("switch", 2, kWfY + 60);
-    tft.drawString("link", 2, kWfY + 70);
+    uiSurface().drawString(b, 2, kWfY + 26);
+    uiSurface().setTextColor(DIM, BG);
+    uiSurface().drawString("tap to", 2, kWfY + 50);
+    uiSurface().drawString("switch", 2, kWfY + 60);
+    uiSurface().drawString("link", 2, kWfY + 70);
 
     float row[kSubcarriers];
     uint32_t q = app::engineWaveRow(s_wfLink, row);
     if (q != s_wfSeq && s_wf.getBuffer()) {
         s_wfSeq = q;
-        s_wf.scroll(0, 2);
-        for (int i = 0; i < kSubcarriers; i++) { s_wf.setColor(heat(i, row[i])); s_wf.fillRect(i * 5, 0, 5, 2); }
+        s_wf.scroll(0, 1);
+        for (int i = 0; i < kSubcarriers; i++) { s_wf.setColor(heat(i, row[i])); s_wf.fillRect(i, 0, 1, 1); }
         s_wfMeanOk = true;
-        s_wf.pushSprite(kWfX, kWfY);
+        boardPushUiSprite(s_wf,kWfX,kWfY,5,2);
     }
 }
 
 // ---------- MOTION ----------
 static void bar(int x, int y, int w, int h, float frac, uint16_t col, float mark = -1) {
     frac = frac < 0 ? 0 : frac > 1 ? 1 : frac;
-    tft.fillRect(x, y, (int)(w * frac), h, col);
-    tft.fillRect(x + (int)(w * frac), y, w - (int)(w * frac), h, PANEL);
-    if (mark >= 0) tft.drawFastVLine(x + (int)(w * mark), y - 2, h + 4, TEXT);
+    uiSurface().fillRect(x, y, (int)(w * frac), h, col);
+    uiSurface().fillRect(x + (int)(w * frac), y, w - (int)(w * frac), h, PANEL);
+    if (mark >= 0) uiSurface().drawFastVLine(x + (int)(w * mark), y - 2, h + 4, TEXT);
 }
 
 // animated tape: tick marks scrolling left under a meter (speed follows the value)
 static void tape(int x, int y, int w, float level) {
     static float ph = 0;
     ph += 1.0f + 6.0f * (level > 2 ? 2 : level);
-    tft.fillRect(x, y, w, 5, BG);
+    uiSurface().fillRect(x, y, w, 5, BG);
     int off = (int)ph % 10;
     for (int i = -off; i < w; i += 10) {
         if (i < 0) continue;
         int big = ((i + (int)ph) / 10) % 5 == 0;
-        tft.drawFastVLine(x + i, y + (big ? 0 : 2), big ? 5 : 3, big ? GREY : DIM);
+        uiSurface().drawFastVLine(x + i, y + (big ? 0 : 2), big ? 5 : 3, big ? GREY : DIM);
     }
 }
 
 static void drawMotion(const app::Snapshot& s) {
-    if (s_full) tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
+    if (s_full) uiSurface().fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
     int y = kTabH + 22;
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setFont(&fonts::Font4);
-    tft.setTextColor(stateColor(s.state), BG);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextColor(stateColor(s.state), BG);
     char b[48];
     if (s.state == Presence::Calibrating) snprintf(b, sizeof(b), "CALIBRATING %d%%   ", s.calibPct);
     else snprintf(b, sizeof(b), "%-12s", presenceName(s.state));
-    tft.drawString(b, 6, y);
-    tft.setFont(&fonts::Font2);
-    tft.setTextColor(DIM, BG);
-    if (s.state == Presence::Calibrating) tft.drawString("leave the room for the baseline   ", 6, y + 28);
-    else tft.drawString("motion                              ", 6, y + 28);
+    uiSurface().drawString(b, 6, y);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(DIM, BG);
+    if (s.state == Presence::NoSignal) uiSurface().drawString("wait",6,y+30);
+    else if (s.state == Presence::Calibrating) uiSurface().drawString("quiet", 6, y + 30);
+    else uiSurface().drawString("motion", 6, y + 30);
+    uiSurface().fillRect(0,222,320,18,BG);
+    if(s.state==Presence::NoSignal || s.state==Presence::Calibrating) {
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().drawString(s.state==Presence::NoSignal ? "NO CSI: SETUP > SCAN or add a helper/node" : "Keep the area still while collecting a baseline",6,226);
+        uiSurface().setFont(&fonts::Font2);
+    }
     bar(60, y + 30, 250, 12, s.motionLevel / 100.0f, ramp(s.motionLevel / 50.0f), 0.5f);
     tape(60, y + 44, 250, s.motionLevel / 50.0f);
 
     // per-link motion ratio + static deviation
     int ly = y + 52;
     for (int l = 0; l < kNumLinks; l++) {
-        tft.setTextColor(s.fresh[l] ? TEXT : DIM, BG);
-        tft.setFont(&fonts::Font0);
+        uiSurface().setTextColor(s.fresh[l] ? TEXT : DIM, BG);
+        uiSurface().setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%-7s %3.0f/s", linkLabel(l, s.mode), s.rate[l]);
-        tft.drawString(b, 6, ly + l * 22);
+        uiSurface().drawString(b, 6, ly + l * 22);
         bar(100, ly + l * 22, 100, 8, s.ratio[l] / 2.0f, ramp(s.ratio[l]), 0.5f);
         bar(210, ly + l * 22, 100, 8, s.devRatio[l] / 2.0f, ramp(s.devRatio[l]), 0.5f);
     }
-    tft.setTextColor(DIM, BG);
-    tft.drawString("motion/thr      static change", 100, ly + 66);
+    uiSurface().setTextColor(DIM, BG);
+    uiSurface().drawString("motion/thr      static change", 100, ly + 66);
 
     // breathing + zone
     int by = ly + 82;
-    tft.setFont(&fonts::Font2);
-    tft.setTextColor(TEXT, BG);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(TEXT, BG);
     if (s.bpm > 0) snprintf(b, sizeof(b), "breathing %.1f /min (%s)     ", s.bpm, linkLabel(s.breathLink, s.mode));
     else snprintf(b, sizeof(b), "breathing --  (sit still ~25 s)     ");
-    tft.drawString(b, 6, by);
+    uiSurface().drawString(b, 6, by);
     app::zonesLock();
-    const char* zn = s.zone >= 0 && s.zone < app::zones().count ? app::zones().zones[s.zone].name : nullptr;
+    const char* zn = app::zones() && s.zone >= 0 && s.zone < app::zones()->count ? app::zones()->zones[s.zone].name : nullptr;
     if (zn) snprintf(b, sizeof(b), "zone %s %.0f%%          ", zn, s.zoneConf * 100);
     else snprintf(b, sizeof(b), "zone --                ");
     app::zonesUnlock();
-    tft.setTextColor(TEXT, BG);
-    tft.drawString(b, 6, by + 18);
+    uiSurface().setTextColor(TEXT, BG);
+    uiSurface().drawString(b, 6, by + 18);
     // CONTACT target box around the state + which link is disturbed (rough sector hint)
     static bool boxShown = false;
     if (s.contact) {
         int bx = 2, byy = y - 4, bw = 200, bh = 30, c = 8;
         uint16_t col = (millis() / 250) & 1 ? RED : DKRED;
-        tft.drawFastHLine(bx, byy, c, col); tft.drawFastVLine(bx, byy, c, col);
-        tft.drawFastHLine(bx + bw - c, byy, c, col); tft.drawFastVLine(bx + bw - 1, byy, c, col);
-        tft.drawFastHLine(bx, byy + bh - 1, c, col); tft.drawFastVLine(bx, byy + bh - c, c, col);
-        tft.drawFastHLine(bx + bw - c, byy + bh - 1, c, col); tft.drawFastVLine(bx + bw - 1, byy + bh - c, c, col);
-        tft.setFont(&fonts::Font2);
-        tft.setTextDatum(textdatum_t::top_right);
-        tft.setTextColor(RED, BG);
+        uiSurface().drawFastHLine(bx, byy, c, col); uiSurface().drawFastVLine(bx, byy, c, col);
+        uiSurface().drawFastHLine(bx + bw - c, byy, c, col); uiSurface().drawFastVLine(bx + bw - 1, byy, c, col);
+        uiSurface().drawFastHLine(bx, byy + bh - 1, c, col); uiSurface().drawFastVLine(bx, byy + bh - c, c, col);
+        uiSurface().drawFastHLine(bx + bw - c, byy + bh - 1, c, col); uiSurface().drawFastVLine(bx + bw - 1, byy + bh - c, c, col);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextDatum(textdatum_t::top_right);
+        uiSurface().setTextColor(RED, BG);
         snprintf(b, sizeof(b), "CONTACT %s", s.trend > 0 ? "CLOSING" : s.trend < 0 ? "OPENING" : "       ");
-        tft.drawString(b, 316, y + 4);
+        uiSurface().drawString(b, 316, y + 4);
         for (int l = 0; l < kNumLinks; l++)
-            if (l == s.contactLink) tft.drawRect(4, ly + l * 22 - 2, 92, 12, RED);
+            if (l == s.contactLink) uiSurface().drawRect(4, ly + l * 22 - 2, 92, 12, RED);
         boxShown = true;
     } else if (boxShown) {
         boxShown = false;
         s_full = true;
     }
     if (s.driftWarn || s.apMovedSinceLast) {
-        tft.fillRect(0, 222, 320, 18, RED);
-        tft.setTextColor(WHITE);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.drawString(s.mode == MODE_HOTSPOT ? "BASELINE DRIFT: phone moved? REBASELINE" : "BASELINE DRIFT: tap SETUP > REBASELINE", 160, 231);
+        uiSurface().fillRect(0, 222, 320, 18, RED);
+        uiSurface().setTextColor(boardUiMonochrome() ? BG : WHITE);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().drawString(s.mode == MODE_HOTSPOT ? "BASELINE DRIFT: phone moved? REBASELINE" : "BASELINE DRIFT: tap SETUP > REBASELINE", 160, 231);
     } else {
-        tft.fillRect(0, 222, 320, 18, BG);
+        uiSurface().fillRect(0, 222, 320, 18, BG);
     }
 }
 
@@ -320,54 +332,63 @@ static void mapToScreen(uint16_t x, uint16_t y, int& sx, int& sy) {
 }
 
 static void drawZones(const app::Snapshot& s) {
+    if(s.mode==MODE_PERIMETER){
+        uiSurface().fillRect(0,kTabH+16,320,200,BG);
+        uiSurface().setFont(&fonts::Font2);uiSurface().setTextDatum(textdatum_t::top_left);
+        uiSurface().setTextColor(TEXT,BG);uiSurface().drawString("Zone learning is inactive",10,70);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().drawString(s.mode==MODE_PERIMETER?"Use FIELD for perimeter controls":"See resources on the serial console",10,100);
+        return;
+    }
     static int lastZone = -2, lastRec = -1, lastCount = -1, lastPct = -1;
     app::zonesLock();
-    ZoneModel& m = app::zones();
-    bool changed = s_full || lastZone != s.zone || lastRec != s.recPct + s.recCountdown * 1000 || lastCount != m.count;
+    auto* model=app::zones();
+    int zoneCount=model?model->count:0;
+    bool changed = s_full || lastZone != s.zone || lastRec != s.recPct + s.recCountdown * 1000 || lastCount != zoneCount;
     if (changed) {
         lastZone = s.zone;
         lastRec = s.recPct + s.recCountdown * 1000;
-        lastCount = m.count;
-        tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
-        tft.drawRect(kMapX, kMapY, kMapW, kMapH, ORANGE);
-        tft.setFont(&fonts::Font0);
+        lastCount = zoneCount;
+        uiSurface().fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
+        uiSurface().drawRect(kMapX, kMapY, kMapW, kMapH, ORANGE);
+        uiSurface().setFont(&fonts::Font0);
         if (s_zu == ZU_PICK_NAME) {
-            tft.setTextColor(AMBER);
-            tft.setTextDatum(textdatum_t::top_left);
-            tft.drawString("pick a name:", kMapX + 6, kMapY + 4);
+            uiSurface().setTextColor(AMBER);
+            uiSurface().setTextDatum(textdatum_t::top_left);
+            uiSurface().drawString("pick a name:", kMapX + 6, kMapY + 4);
             for (int i = 0; i < 8; i++) button(kMapX + 8 + (i % 2) * 108, kMapY + 18 + (i / 2) * 40, 100, 32, kNames[i]);
         } else {
-            for (int z = 0; z < m.count; z++) {
+            for (int z = 0; z < zoneCount; z++) {
                 int sx, sy;
-                mapToScreen(m.zones[z].x, m.zones[z].y, sx, sy);
+                mapToScreen(model->zones[z].x, model->zones[z].y, sx, sy);
                 bool cur = z == s.zone, sel = z == s_zoneSel;
-                uint16_t c = cur ? RED : m.zones[z].n ? ORANGE : DIM;
-                if (cur) tft.fillCircle(sx, sy, 12, DKRED);
-                tft.fillCircle(sx, sy, 6, c);
-                if (sel) tft.drawCircle(sx, sy, 10, TEXT);
-                tft.setTextColor(cur ? RED : TEXT);
-                tft.setTextDatum(textdatum_t::top_center);
-                tft.drawString(m.zones[z].name, sx, sy + 9);
+                uint16_t c = cur ? RED : model->zones[z].n ? ORANGE : DIM;
+                if (cur) uiSurface().fillCircle(sx, sy, 12, DKRED);
+                uiSurface().fillCircle(sx, sy, 6, c);
+                if (sel) uiSurface().drawCircle(sx, sy, 10, TEXT);
+                uiSurface().setTextColor(cur ? RED : TEXT);
+                uiSurface().setTextDatum(textdatum_t::top_center);
+                uiSurface().drawString(model->zones[z].name, sx, sy + 9);
             }
-            tft.setTextColor(DIM);
-            tft.setTextDatum(textdatum_t::bottom_left);
-            if (s_zu == ZU_PLACE) { tft.setTextColor(AMBER); tft.drawString("tap the map to place it", kMapX + 4, kMapY + kMapH - 3); }
-            else if (m.count == 0) tft.drawString("+ZONE to add couch, desk...", kMapX + 4, kMapY + kMapH - 3);
-            else tft.drawString("tap a dot to select", kMapX + 4, kMapY + kMapH - 3);
+            uiSurface().setTextColor(DIM);
+            uiSurface().setTextDatum(textdatum_t::bottom_left);
+            if (s_zu == ZU_PLACE) { uiSurface().setTextColor(AMBER); uiSurface().drawString("tap the map to place it", kMapX + 4, kMapY + kMapH - 3); }
+            else if (zoneCount == 0) uiSurface().drawString("+ZONE to add couch, desk...", kMapX + 4, kMapY + kMapH - 3);
+            else uiSurface().drawString("tap a dot to select", kMapX + 4, kMapY + kMapH - 3);
         }
         int bx = 238;
         button(bx, kMapY, 78, 30, "+ZONE");
         button(bx, kMapY + 36, 78, 30, s.recording ? "STOP" : "REC", s_zoneSel >= 0 ? AMBER : DIM, s.recording);
         button(bx, kMapY + 72, 78, 30, "DEL", s_zoneSel >= 0 ? AMBER : DIM);
         button(bx, kMapY + 108, 78, 30, millis() - s_clrArmMs < 3000 ? "SURE?" : "CLEAR", RED);
-        tft.setTextDatum(textdatum_t::top_left);
-        tft.setFont(&fonts::Font0);
+        uiSurface().setTextDatum(textdatum_t::top_left);
+        uiSurface().setFont(&fonts::Font0);
         char b[40];
-        if (s.recording && s.recCountdown) { tft.setTextColor(GOLD); snprintf(b, sizeof(b), "stand there.. %d", s.recCountdown); }
-        else if (s.recording) { tft.setTextColor(RED); snprintf(b, sizeof(b), "REC %d%%", s.recPct); }
-        else if (s_zoneSel >= 0 && s_zoneSel < m.count) { tft.setTextColor(TEXT); snprintf(b, sizeof(b), "%s: %d samples", m.zones[s_zoneSel].name, m.zones[s_zoneSel].n); }
+        if (s.recording && s.recCountdown) { uiSurface().setTextColor(GOLD); snprintf(b, sizeof(b), "stand there.. %d", s.recCountdown); }
+        else if (s.recording) { uiSurface().setTextColor(RED); snprintf(b, sizeof(b), "REC %d%%", s.recPct); }
+        else if (s_zoneSel >= 0 && s_zoneSel < zoneCount) { uiSurface().setTextColor(TEXT); snprintf(b, sizeof(b), "%s: %d samples", model->zones[s_zoneSel].name, model->zones[s_zoneSel].n); }
         else b[0] = 0;
-        tft.drawString(b, bx - 2, kMapY + 146);
+        uiSurface().drawString(b, bx - 2, kMapY + 146);
     }
     (void)lastPct;
     app::zonesUnlock();
@@ -376,14 +397,14 @@ static void drawZones(const app::Snapshot& s) {
 // ---------- SETUP ----------
 static void drawSetup(const app::Snapshot& s) {
     if (!s_full) return;
-    tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
+    uiSurface().fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
     Settings& S = app::settings();
     char b[48];
-    tft.setFont(&fonts::Font2);
-    tft.setTextDatum(textdatum_t::middle_left);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextDatum(textdatum_t::middle_left);
     if (s_scanOpen) {
-        tft.setTextColor(AMBER);
-        tft.drawString(s_apN ? "tap your router / hotspot:" : "no APs heard", 6, kTabH + 26);
+        uiSurface().setTextColor(AMBER);
+        uiSurface().drawString(s_apN ? "tap your router / hotspot:" : "no APs heard", 6, kTabH + 26);
         for (int i = 0; i < s_apN && i < 8; i++) {
             snprintf(b, sizeof(b), "%-18.18s ch%-2u %4d", s_aps[i].ssid, s_aps[i].channel, s_aps[i].rssi);
             button(4, kTabH + 38 + i * 22, 312, 20, b, AMBER);
@@ -392,10 +413,10 @@ static void drawSetup(const app::Snapshot& s) {
         return;
     }
     if (s_slotsOpen) {
-        tft.setTextColor(AMBER);
-        tft.setFont(&fonts::Font0);
+        uiSurface().setTextColor(AMBER);
+        uiSurface().setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%s  auto pos. approx.  tap a row to cycle slot", perim::shapeName(app::perimShape()));
-        tft.drawString(b, 6, kTabH + 22);
+        uiSurface().drawString(b, 6, kTabH + 22);
         perim::PerimMap& pm = s_pm;  // shared copy (static RAM is tight)
         if (app::perimActive()) app::perimCopy(pm);
         int rowi = 0;
@@ -417,13 +438,13 @@ static void drawSetup(const app::Snapshot& s) {
     }
     int y = kTabH + 22;
     auto row = [&](const char* label, const char* val, int yy) {
-        tft.setTextColor(DIM);
-        tft.setTextDatum(textdatum_t::middle_left);
-        tft.drawString(label, 6, yy + 12);
+        uiSurface().setTextColor(DIM);
+        uiSurface().setTextDatum(textdatum_t::middle_left);
+        uiSurface().drawString(label, 6, yy + 12);
         button(84, yy, 30, 24, "<");
-        tft.setTextColor(TEXT);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.drawString(val, 170, yy + 12);
+        uiSurface().setTextColor(TEXT);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().drawString(val, 170, yy + 12);
         button(226, yy, 30, 24, ">");
     };
     bool perim = S.mode == MODE_PERIMETER;
@@ -437,9 +458,9 @@ static void drawSetup(const app::Snapshot& s) {
         else snprintf(sh, sizeof(sh), "%s", perim::shapeName(app::perimShape()));
         row("SHAPE", sh, y + 56);
         row("THEME", app::perimTheme() == app::THEME_RETRO ? "RETRO 1-BIT" : "COLOR", y + 84);
-        tft.setTextColor(DIM);
-        tft.setTextDatum(textdatum_t::middle_left);
-        tft.setFont(&fonts::Font2);
+        uiSurface().setTextColor(DIM);
+        uiSurface().setTextDatum(textdatum_t::middle_left);
+        uiSurface().setFont(&fonts::Font2);
         button(4, y + 112, 100, 24, app::perimDisplaysOn() ? "SCREENS ON" : "SCREENS OFF",
                app::perimDisplaysOn() ? AMBER : GREY, app::perimDisplaysOn());
         button(110, y + 112, 64, 24, "SLOTS", AMBER);
@@ -452,11 +473,11 @@ static void drawSetup(const app::Snapshot& s) {
         row("k MOVE", b, y + 56);
         snprintf(b, sizeof(b), "%.1f", S.kStill);
         row("k STILL", b, y + 84);
-        tft.setTextColor(DIM);
-        tft.setTextDatum(textdatum_t::middle_left);
-        tft.drawString("AP", 6, y + 124);
-        tft.setTextColor(macIsZero(S.apBssid) ? RED : TEXT);
-        tft.drawString(macIsZero(S.apBssid) ? "not set" : "set", 84, y + 124);
+        uiSurface().setTextColor(DIM);
+        uiSurface().setTextDatum(textdatum_t::middle_left);
+        uiSurface().drawString("AP", 6, y + 124);
+        uiSurface().setTextColor(macIsZero(S.apBssid) ? RED : TEXT);
+        uiSurface().drawString(macIsZero(S.apBssid) ? "not set" : "set", 84, y + 124);
         button(140, y + 112, 64, 24, "SCAN");
     }
     button(262, y, 54, 52, "APPLY", GOLD);
@@ -465,93 +486,114 @@ static void drawSetup(const app::Snapshot& s) {
     button(4, y + 144, 100, 26, "REBASELINE", ORANGE);
     button(110, y + 144, 94, 26, csv[S.csvMode % 3]);
     char ip[20];
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(DIM);
-    tft.setTextDatum(textdatum_t::top_left);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(DIM);
+    uiSurface().setTextDatum(textdatum_t::top_left);
     if (app::engineHasIp(ip, sizeof(ip))) snprintf(b, sizeof(b), "web: cyd-csi.local");
     else snprintf(b, sizeof(b), "web: offline");
-    tft.drawString(b, 212, y + 150);
+    uiSurface().drawString(b, 212, y + 150);
     snprintf(b, sizeof(b), "csi %u drop %u", (unsigned)s.csiSeen, (unsigned)s.csiDropped);
-    tft.drawString(b, 212, y + 162);
+    uiSurface().drawString(b, 212, y + 162);
+    button(4,218,200,22,"SETUP WIZARD / PASSWORDS");
 }
 
 // pending mode/channel edits are applied (reboot) with APPLY
 static uint8_t s_pendMode = 255, s_pendChan = 0;
 
-static void touchSetup(int x, int y) {
-    Settings& S = app::settings();
-    if (s_scanOpen) {
-        if (hit(x, y, 240, 214, 76, 24)) { s_scanOpen = false; s_full = true; return; }
-        for (int i = 0; i < s_apN && i < 8; i++) {
-            if (hit(x, y, 4, kTabH + 38 + i * 22, 312, 20)) {
-                memcpy(S.apBssid, s_aps[i].bssid, 6);
-                S.channel = s_aps[i].channel;
-                s_scanOpen = false;
-                app::settingsApplyRestart();
-            }
+static void touchSetupScan(int x, int y, Settings& S) {
+    if (hit(x, y, 240, 214, 76, 24)) { s_scanOpen = false; s_full = true; return; }
+    for (int i = 0; i < s_apN && i < 8; i++) {
+        if (hit(x, y, 4, kTabH + 38 + i * 22, 312, 20)) {
+            memcpy(S.apBssid, s_aps[i].bssid, 6);
+            S.channel = s_aps[i].channel;
+            s_scanOpen = false;
+            app::settingsApplyRestart();
         }
-        return;
     }
-    if (s_slotsOpen) {
-        if (hit(x, y, 240, 214, 76, 24)) { s_slotsOpen = false; s_full = true; return; }
-        if (hit(x, y, 4, 214, 90, 24)) { app::perimAutoLayout(); s_full = true; return; }
-        if (app::perimActive()) {
-            perim::PerimMap& pm = s_pm;
-            app::perimCopy(pm);
-            int rowi = 0, ns = pm.slotCount();
-            for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
-                if (!pm.nodes[i].used) continue;
-                if (hit(x, y, 4, kTabH + 36 + rowi * 22, 312, 20)) {
-                    const perim::MapNode& n = pm.nodes[i];
-                    int next = n.slotLocked ? n.slot + 1 : 0;
-                    if (next >= ns) app::perimAssignSlot(n.id, -1);
-                    else app::perimAssignSlot(n.id, next);
-                    break;
-                }
-                rowi++;
+}
+
+static void touchSetupSlots(int x, int y) {
+    if (hit(x, y, 240, 214, 76, 24)) { s_slotsOpen = false; s_full = true; return; }
+    if (hit(x, y, 4, 214, 90, 24)) { app::perimAutoLayout(); s_full = true; return; }
+    if (app::perimActive()) {
+        perim::PerimMap& pm = s_pm;
+        app::perimCopy(pm);
+        int rowi = 0, ns = pm.slotCount();
+        for (int i = 0; i < perim::kMaxNodes && rowi < 7; i++) {
+            if (!pm.nodes[i].used) continue;
+            if (hit(x, y, 4, kTabH + 36 + rowi * 22, 312, 20)) {
+                const perim::MapNode& n = pm.nodes[i];
+                int next = n.slotLocked ? n.slot + 1 : 0;
+                if (next >= ns) app::perimAssignSlot(n.id, -1);
+                else app::perimAssignSlot(n.id, next);
+                break;
             }
+            rowi++;
         }
-        s_full = true;
-        return;
     }
-    int y0 = kTabH + 22;
-    if (s_pendMode == 255) { s_pendMode = S.mode; s_pendChan = S.channel; }
-    bool live = false;
-    bool perim = S.mode == MODE_PERIMETER;
+    s_full = true;
+}
+
+static bool touchSetupMode(int x, int y, int y0, Settings& S) {
     if (hit(x, y, 84, y0, 30, 24)) { S.mode = (S.mode + MODE_COUNT - 1) % MODE_COUNT; }
     else if (hit(x, y, 226, y0, 30, 24)) { S.mode = (S.mode + 1) % MODE_COUNT; }
     else if (hit(x, y, 84, y0 + 28, 30, 24)) { S.channel = S.channel > 1 ? S.channel - 1 : 13; }
     else if (hit(x, y, 226, y0 + 28, 30, 24)) { S.channel = S.channel < 13 ? S.channel + 1 : 1; }
-    else if (perim && (hit(x, y, 84, y0 + 56, 30, 24) || hit(x, y, 226, y0 + 56, 30, 24))) {
+    else return false;
+    return true;
+}
+
+static bool touchSetupPerimeter(int x, int y, int y0) {
+    if (hit(x, y, 84, y0 + 56, 30, 24) || hit(x, y, 226, y0 + 56, 30, 24)) {
         int dir = hit(x, y, 226, y0 + 56, 30, 24) ? 1 : -1;
         int sh = ((int)app::perimShape() + dir + perim::SHAPE_COUNT) % perim::SHAPE_COUNT;
         app::perimSetShape((perim::LayoutShape)sh, app::perimCircleN());
-    } else if (perim && (hit(x, y, 84, y0 + 84, 30, 24) || hit(x, y, 226, y0 + 84, 30, 24))) {
+    } else if (hit(x, y, 84, y0 + 84, 30, 24) || hit(x, y, 226, y0 + 84, 30, 24)) {
         app::UiTheme next = app::perimTheme() == app::THEME_COLOR ? app::THEME_RETRO : app::THEME_COLOR;
         retroCapture();
         app::perimSetTheme(next);
         retroPresent(csi::bitbit::BT_CRT);
-    } else if (perim && hit(x, y, 4, y0 + 112, 100, 24)) {
+    } else if (hit(x, y, 4, y0 + 112, 100, 24)) {
         app::perimSetDisplays(0, !app::perimDisplaysOn());
-    } else if (perim && hit(x, y, 110, y0 + 112, 64, 24)) {
+    } else if (hit(x, y, 110, y0 + 112, 64, 24)) {
         s_slotsOpen = true;
-    } else if (perim && app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 180, y0 + 112, 36, 24)) {
+    } else if (app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 180, y0 + 112, 36, 24)) {
         app::perimSetShape(perim::SHAPE_CIRCLE, app::perimCircleN() > 3 ? app::perimCircleN() - 1 : 3);
-    } else if (perim && app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 220, y0 + 112, 36, 24)) {
+    } else if (app::perimShape() == perim::SHAPE_CIRCLE && hit(x, y, 220, y0 + 112, 36, 24)) {
         app::perimSetShape(perim::SHAPE_CIRCLE, app::perimCircleN() < 16 ? app::perimCircleN() + 1 : 16);
-    } else if (!perim && hit(x, y, 84, y0 + 56, 30, 24)) { S.kMove = S.kMove > 1.5f ? S.kMove - 0.5f : 1.0f; live = true; }
-    else if (!perim && hit(x, y, 226, y0 + 56, 30, 24)) { S.kMove = S.kMove < 12 ? S.kMove + 0.5f : 12; live = true; }
-    else if (!perim && hit(x, y, 84, y0 + 84, 30, 24)) { S.kStill = S.kStill > 1.0f ? S.kStill - 0.5f : 0.5f; live = true; }
-    else if (!perim && hit(x, y, 226, y0 + 84, 30, 24)) { S.kStill = S.kStill < 10 ? S.kStill + 0.5f : 10; live = true; }
-    else if (!perim && hit(x, y, 140, y0 + 112, 64, 24)) {
-        tft.fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
-        tft.setTextColor(AMBER);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.setFont(&fonts::Font2);
-        tft.drawString("listening for beacons, ch 1-13...", 160, 130);
+    } else return false;
+    return true;
+}
+
+static bool touchSetupClassic(int x, int y, int y0, Settings& S, bool& live) {
+    if (hit(x, y, 84, y0 + 56, 30, 24)) { S.kMove = S.kMove > 1.5f ? S.kMove - 0.5f : 1.0f; live = true; }
+    else if (hit(x, y, 226, y0 + 56, 30, 24)) { S.kMove = S.kMove < 12 ? S.kMove + 0.5f : 12; live = true; }
+    else if (hit(x, y, 84, y0 + 84, 30, 24)) { S.kStill = S.kStill > 1.0f ? S.kStill - 0.5f : 0.5f; live = true; }
+    else if (hit(x, y, 226, y0 + 84, 30, 24)) { S.kStill = S.kStill < 10 ? S.kStill + 0.5f : 10; live = true; }
+    else if (hit(x, y, 140, y0 + 112, 64, 24)) {
+        uiSurface().fillRect(0, kTabH + 16, 320, 240 - kTabH - 16, BG);
+        uiSurface().setTextColor(AMBER);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().drawString("listening for beacons, ch 1-13...", 160, 130);
         s_apN = app::engineScanAps(s_aps, 12);
         s_scanOpen = true;
-    }
+    } else return false;
+    return true;
+}
+
+static void touchSetup(int x, int y) {
+    if (hit(x, y, 4, 218, 200, 22)) { setupWizardOpen(); return; }
+    Settings& S = app::settings();
+    if (s_scanOpen) { touchSetupScan(x, y, S); return; }
+    if (s_slotsOpen) { touchSetupSlots(x, y); return; }
+    int y0 = kTabH + 22;
+    if (s_pendMode == 255) { s_pendMode = S.mode; s_pendChan = S.channel; }
+    bool live = false;
+    bool perimeter = S.mode == MODE_PERIMETER;
+    if (touchSetupMode(x, y, y0, S)) {}
+    else if (perimeter && touchSetupPerimeter(x, y, y0)) {}
+    else if (!perimeter && touchSetupClassic(x, y, y0, S, live)) {}
     else if (hit(x, y, 262, y0, 54, 52)) {
         if (S.mode == MODE_STANDALONE && s_pendMode != MODE_STANDALONE && S.channel == s_pendChan) S.channel = 6;
         app::settingsApplyRestart();
@@ -564,7 +606,9 @@ static void touchSetup(int x, int y) {
 }
 
 static void touchZones(int x, int y, const app::Snapshot& s) {
-    ZoneModel& m = app::zones();
+    if(s.mode==MODE_PERIMETER)return;
+    auto* model=app::zones();
+    int zoneCount=model?model->count:0;
     int bx = 238;
     if (s_zu == ZU_PICK_NAME) {
         for (int i = 0; i < 8; i++) {
@@ -586,7 +630,7 @@ static void touchZones(int x, int y, const app::Snapshot& s) {
         s_full = true;
         return;
     }
-    if (hit(x, y, bx, kMapY, 78, 30)) { s_zu = m.count < kMaxZones ? ZU_PICK_NAME : ZU_IDLE; }
+    if (hit(x, y, bx, kMapY, 78, 30)) { s_zu = zoneCount < kMaxZones ? ZU_PICK_NAME : ZU_IDLE; }
     else if (hit(x, y, bx, kMapY + 36, 78, 30)) {
         if (s.recording) app::zoneRecordCancel();
         else if (s_zoneSel >= 0) app::zoneRecord(s_zoneSel);
@@ -598,9 +642,9 @@ static void touchZones(int x, int y, const app::Snapshot& s) {
     } else if (hit(x, y, kMapX, kMapY, kMapW, kMapH)) {
         app::zonesLock();
         int best = -1, bd = 26 * 26;
-        for (int z = 0; z < m.count; z++) {
+        for (int z = 0; z < zoneCount; z++) {
             int sx, sy;
-            mapToScreen(m.zones[z].x, m.zones[z].y, sx, sy);
+            mapToScreen(model->zones[z].x, model->zones[z].y, sx, sy);
             int d = (sx - x) * (sx - x) + (sy - y) * (sy - y);
             if (d < bd) { bd = d; best = z; }
         }
@@ -618,6 +662,26 @@ static void touchZones(int x, int y, const app::Snapshot& s) {
 // layout bearing is relative to node 1, not sensing. Grid cells are approximate. Drawn into a 4-bit palette sprite (20 KB, allocated only while HUD is open).
 static lgfx::LGFX_Sprite s_hud(&tft);
 static constexpr int kHudX = 0, kHudY = kTabH + 16, kHudW = 200, kHudH = 200;
+// HUD and WAVE reuse one retained packed-pixel allocation. Repeated tab
+// changes must not depend on finding another large contiguous DMA heap block.
+static constexpr size_t kSpriteBytes=kHudW*kHudH/2+4;
+static_assert(kWfCols*kWfRows/2+4<=kSpriteBytes,"shared storage must fit the compact waterfall");
+static uint8_t* s_spritePixels=nullptr;
+static bool attachUiSprite(lgfx::LGFX_Sprite& sprite,int w,int h){
+    if(sprite.getBuffer())return true;
+    if(!s_spritePixels){
+        s_spritePixels=static_cast<uint8_t*>(runtime::allocate(runtime::Memory::Graphics,kSpriteBytes));
+        if(!s_spritePixels)return false;
+        memset(s_spritePixels+kSpriteBytes-4,0xa5,4);
+    }
+    tft.waitDMA();
+    // Set panel depth before attaching external packed storage.
+    sprite.setColorDepth(uint8_t(4));
+    sprite.setBuffer(s_spritePixels,w,h);
+    if(!sprite.createPalette()){sprite.deleteSprite();return false;}
+    return true;
+}
+
 enum HudPal : uint8_t { H_BG, H_GRID, H_GREY2, H_GREY, H_LGREY, H_WHITE, H_DORANGE, H_AMBER, H_ORANGE, H_ORED, H_RED,
                         H_DRED, H_MRED, H_DAMBER, H_OGLOW, H_RGLOW };
 static void hudPalette() {
@@ -655,78 +719,61 @@ static int s_ctN = 0;
 static uint32_t s_ctMs = 0;
 static bool s_ctWas = false;
 
-static void buildHud(const app::Snapshot& s) {
-    Hud& h = s_h;
-    h = Hud();
-    uint32_t now = millis();
-    h.perimeter = s.mode == MODE_PERIMETER && app::perimActive();
-    if (h.perimeter) {
-        if (!s_pmDisp) s_pmDisp = new perim::MapMorph;
-        app::perimCopy(s_pm, s_pmDisp);
-        int idx[perim::kMaxNodes];
-        for (int i = 0; i < perim::kMaxNodes; i++) {
-            idx[i] = -1;
-            const perim::MapNode& m = s_pm.nodes[i];
-            if (!m.used) continue;
-            idx[i] = h.nn;
-            int16_t px = s_pmDisp->x(s_pm, i), py = s_pmDisp->y(s_pm, i);
-            h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0),
-                           !m.lost && m.lastMs && now - m.lastMs < 10000, m.vbat, m.hops, nullptr};
-            if (m.lost) { h.lost++; h.n[h.nn - 1].lost = true; }
+static void hudExpectedLinks(Hud& h) {
+    // expected tripwire edges that have no measured score yet (grey)
+    uint16_t ea[perim::kMaxLinks], eb[perim::kMaxLinks];
+    int np = s_pm.expectedPairs(ea, eb, perim::kMaxLinks);
+    for (int i = 0; i < np && h.nl < perim::kMaxLinks; i++) {
+        if (!ea[i] || !eb[i]) continue;
+        int ia = -1, ib = -1;
+        for (int k = 0; k < h.nn; k++) {
+            if (h.n[k].id == ea[i]) ia = k;
+            if (h.n[k].id == eb[i]) ib = k;
         }
-        for (auto& L : s_pm.links) {
-            if (!L.used) continue;
-            int a = s_pm.findNode(L.a), b = s_pm.findNode(L.b);
-            if (a < 0 || b < 0 || idx[a] < 0 || idx[b] < 0) continue;
-            float sc = L.eff;  // tuned score (raw x sens / thr); raw when the link is untuned
-            h.l[h.nl++] = {(uint8_t)idx[a], (uint8_t)idx[b], sc};
-            if (sc > 1) h.hot++;
-        }
-        // expected tripwire edges that have no measured score yet (grey)
-        uint16_t ea[perim::kMaxLinks], eb[perim::kMaxLinks];
-        int np = s_pm.expectedPairs(ea, eb, perim::kMaxLinks);
-        for (int i = 0; i < np && h.nl < perim::kMaxLinks; i++) {
-            if (!ea[i] || !eb[i]) continue;
-            int ia = -1, ib = -1;
-            for (int k = 0; k < h.nn; k++) {
-                if (h.n[k].id == ea[i]) ia = k;
-                if (h.n[k].id == eb[i]) ib = k;
-            }
-            if (ia < 0 || ib < 0) continue;
-            bool have = false;
-            for (int k = 0; k < h.nl; k++)
-                if ((h.l[k].a == ia && h.l[k].b == ib) || (h.l[k].a == ib && h.l[k].b == ia)) have = true;
-            if (!have) h.l[h.nl++] = {(uint8_t)ia, (uint8_t)ib, 0.0f};
-        }
-        // empty shape slots (waiting for a node)
-        for (int s = 0; s < s_pm.nSlots && h.nn < perim::kMaxNodes; s++) {
-            if (s_pm.occupant(s)) continue;
-            h.n[h.nn++] = {s_pm.slotX[s], s_pm.slotY[s], 0, 3, false, 0, 0xff, nullptr};
-        }
-        const perim::ContactEst& c = s_pm.contact;
-        h.contact = c.active;
-        h.cx = c.x; h.cy = c.y; h.strength = c.strength; h.trend = c.trend;
-        h.trN = s_pm.trailN;
-        memcpy(h.trX, s_pm.trailX, sizeof(h.trX));
-        memcpy(h.trY, s_pm.trailY, sizeof(h.trY));
-        return;
+        if (ia < 0 || ib < 0) continue;
+        bool have = false;
+        for (int k = 0; k < h.nl; k++)
+            if ((h.l[k].a == ia && h.l[k].b == ib) || (h.l[k].a == ib && h.l[k].b == ia)) have = true;
+        if (!have) h.l[h.nl++] = {(uint8_t)ia, (uint8_t)ib, 0.0f};
     }
-    // classic: AP / CYD / helper triangle
-    bool alone = s.mode == MODE_STANDALONE;
-    if (!alone) h.n[h.nn++] = {500, 130, 0, 2, s.fresh[LINK_ROUTER_CYD] || s.fresh[LINK_ROUTER_HELPER], 0, 0, "AP"};
-    int cyd = h.nn;
-    h.n[h.nn++] = {170, 820, 0, 1, true, 0, 0, "CYD"};
-    int hlp = h.nn;
-    h.n[h.nn++] = {830, 820, 0, 0, s.helperSeen, 0, 0, "HLP"};
-    auto sc = [&](int l) { return s.fresh[l] ? (s.ratio[l] > s.devRatio[l] ? s.ratio[l] : s.devRatio[l]) : 0.0f; };
-    if (!alone) {
-        h.l[h.nl++] = {0, (uint8_t)cyd, sc(LINK_ROUTER_CYD)};
-        h.l[h.nl++] = {0, (uint8_t)hlp, sc(LINK_ROUTER_HELPER)};
-        h.l[h.nl++] = {(uint8_t)hlp, (uint8_t)cyd, sc(LINK_HELPER_CYD)};
-    } else {
-        float m = sc(LINK_ROUTER_HELPER) > sc(LINK_HELPER_CYD) ? sc(LINK_ROUTER_HELPER) : sc(LINK_HELPER_CYD);
-        h.l[h.nl++] = {(uint8_t)hlp, (uint8_t)cyd, m};
+}
+
+static void hudPerimeter(Hud& h, uint32_t now) {
+    app::perimCopy(s_pm, s_pmDisp);
+    int idx[perim::kMaxNodes];
+    for (int i = 0; i < perim::kMaxNodes; i++) {
+        idx[i] = -1;
+        const perim::MapNode& m = s_pm.nodes[i];
+        if (!m.used) continue;
+        idx[i] = h.nn;
+        int16_t px = s_pmDisp->x(s_pm, i), py = s_pmDisp->y(s_pm, i);
+        h.n[h.nn++] = {px, py, m.id, (uint8_t)(m.id == s_pm.baseId ? 1 : 0),
+                       !m.lost && m.lastMs && now - m.lastMs < 10000, m.vbat, m.hops, nullptr};
+        if (m.lost) { h.lost++; h.n[h.nn - 1].lost = true; }
     }
+    for (auto& L : s_pm.links) {
+        if (!L.used) continue;
+        int a = s_pm.findNode(L.a), b = s_pm.findNode(L.b);
+        if (a < 0 || b < 0 || idx[a] < 0 || idx[b] < 0) continue;
+        float sc = L.eff;  // tuned score (raw x sens / thr); raw when the link is untuned
+        h.l[h.nl++] = {(uint8_t)idx[a], (uint8_t)idx[b], sc};
+        if (sc > 1) h.hot++;
+    }
+    hudExpectedLinks(h);
+    // empty shape slots (waiting for a node)
+    for (int s = 0; s < s_pm.nSlots && h.nn < perim::kMaxNodes; s++) {
+        if (s_pm.occupant(s)) continue;
+        h.n[h.nn++] = {s_pm.slotX[s], s_pm.slotY[s], 0, 3, false, 0, 0xff, nullptr};
+    }
+    const perim::ContactEst& c = s_pm.contact;
+    h.contact = c.active;
+    h.cx = c.x; h.cy = c.y; h.strength = c.strength; h.trend = c.trend;
+    h.trN = s_pm.trailN;
+    memcpy(h.trX, s_pm.trailX, sizeof(h.trX));
+    memcpy(h.trY, s_pm.trailY, sizeof(h.trY));
+}
+
+static void hudClassicContact(Hud& h, const app::Snapshot& s, uint32_t now) {
     float sx = 0, sy = 0, sw = 0;
     for (int i = 0; i < h.nl; i++) {
         if (h.l[i].s <= 1) continue;
@@ -764,6 +811,35 @@ static void buildHud(const app::Snapshot& s) {
     } else if (s.contact) {
         h.cx = h.cy = 500;
     }
+}
+
+static void hudClassic(Hud& h, const app::Snapshot& s, uint32_t now) {
+    // classic: AP / CYD / helper triangle
+    bool alone = s.mode == MODE_STANDALONE;
+    if (!alone) h.n[h.nn++] = {500, 130, 0, 2, s.fresh[LINK_ROUTER_CYD] || s.fresh[LINK_ROUTER_HELPER], 0, 0, "AP"};
+    int cyd = h.nn;
+    h.n[h.nn++] = {170, 820, 0, 1, true, 0, 0, "CYD"};
+    int hlp = h.nn;
+    h.n[h.nn++] = {830, 820, 0, 0, s.helperSeen, 0, 0, "HLP"};
+    auto sc = [&](int l) { return s.fresh[l] ? (s.ratio[l] > s.devRatio[l] ? s.ratio[l] : s.devRatio[l]) : 0.0f; };
+    if (!alone) {
+        h.l[h.nl++] = {0, (uint8_t)cyd, sc(LINK_ROUTER_CYD)};
+        h.l[h.nl++] = {0, (uint8_t)hlp, sc(LINK_ROUTER_HELPER)};
+        h.l[h.nl++] = {(uint8_t)hlp, (uint8_t)cyd, sc(LINK_HELPER_CYD)};
+    } else {
+        float m = sc(LINK_ROUTER_HELPER) > sc(LINK_HELPER_CYD) ? sc(LINK_ROUTER_HELPER) : sc(LINK_HELPER_CYD);
+        h.l[h.nl++] = {(uint8_t)hlp, (uint8_t)cyd, m};
+    }
+    hudClassicContact(h, s, now);
+}
+
+static void buildHud(const app::Snapshot& s) {
+    Hud& h = s_h;
+    h = Hud();
+    uint32_t now = millis();
+    h.perimeter = s.mode == MODE_PERIMETER && app::perimActive();
+    if (h.perimeter) hudPerimeter(h, now);
+    else hudClassic(h, s, now);
 }
 
 static inline int hx(float x) { return 10 + (int)(x * (kHudW - 20) / perim::kMapSize); }
@@ -993,6 +1069,7 @@ static void hudContact(const Hud& h, uint32_t t) {
 static void drawHudMap() {
     const Hud& h = s_h;
     uint32_t t = millis();
+    s_hud.clearClipRect();
     hudBackdrop();
     hudGridCells(h, t);
     hudBasePulse(h, t);
@@ -1000,42 +1077,45 @@ static void drawHudMap() {
     hudTrail(h);
     hudNodes(h, t);
     hudContact(h, t);
-    s_hud.pushSprite(kHudX, kHudY);
+    boardPushUiSprite(s_hud,kHudX,kHudY);
 }
 
 static void drawHudPanel(const app::Snapshot& s) {
     const Hud& h = s_h;
     const int x = 204, w = 116;
     char b[40];
-    tft.fillRect(x, kHudY, w, 240 - kHudY, BG);
-    tft.setFont(&fonts::Font2);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(AMBER, BG);
-    tft.drawString(h.perimeter ? "PERIMETER" : modeName(s.mode), x, kHudY + 2);
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(GREY, BG);
+    uiSurface().fillRect(x, kHudY, w, 240 - kHudY, BG);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(AMBER, BG);
+    uiSurface().drawString(h.perimeter ? "PERIMETER" : modeName(s.mode), x, kHudY + 2);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(GREY, BG);
     int alive = 0;
     for (int i = 0; i < h.nn; i++) alive += h.n[i].alive;
     snprintf(b, sizeof(b), "units %d/%d links %d", alive, h.nn, h.nl);
-    tft.drawString(b, x, kHudY + 20);
+    uiSurface().drawString(b, x, kHudY + 20);
     snprintf(b, sizeof(b), "hot links %d", h.hot);
-    tft.setTextColor(h.hot ? ORANGE : GREY, BG);
-    tft.drawString(b, x, kHudY + 31);
+    uiSurface().setTextColor(h.hot ? ORANGE : GREY, BG);
+    uiSurface().drawString(b, x, kHudY + 31);
     app::FieldView fv;
     if (h.perimeter) app::fieldView(fv);
     else memset(&fv, 0, sizeof(fv));
-    if (s.state == Presence::Calibrating) {
+    if(s.state==Presence::NoSignal) {
+        uiSurface().setTextColor(AMBER,BG);
+        uiSurface().drawString("NO CSI: SEE SETUP",x,kHudY+44);
+    } else if (s.state == Presence::Calibrating) {
         snprintf(b, sizeof(b), "CALIBRATING %d%%", s.calibPct);
-        tft.setTextColor(AMBER, BG);
-        tft.drawString(b, x, kHudY + 44);
+        uiSurface().setTextColor(AMBER, BG);
+        uiSurface().drawString(b, x, kHudY + 44);
     } else if (h.perimeter) {
         const char* mn = fv.walk ? "WALK TEST" : fv.learning ? "LEARNING.." : csi::field::armName(fv.eff);
-        tft.setTextColor(fv.walk || fv.learning ? AMBER : fv.eff == csi::field::ARM_ARMED ? RED
+        uiSurface().setTextColor(fv.walk || fv.learning ? AMBER : fv.eff == csi::field::ARM_ARMED ? RED
                          : fv.eff == csi::field::ARM_QUIET ? ORANGE : GREY, BG);
         snprintf(b, sizeof(b), "%-10s%s", mn, fv.schedMatch >= 0 && !fv.overrideOn ? " sched" : "      ");
-        tft.drawString(b, x, kHudY + 44);
+        uiSurface().drawString(b, x, kHudY + 44);
     }
-    // contact block — also reflects grid cell hits so a lit grid is not shown as CLEAR
+    // contact block â€” also reflects grid cell hits so a lit grid is not shown as CLEAR
     int y = kHudY + 58;
     int nMove = 0, nOcc = 0;
     if (h.perimeter) {
@@ -1046,59 +1126,59 @@ static void drawHudPanel(const app::Snapshot& s) {
     }
     if (h.contact) {
         bool blink = (millis() / 300) & 1;
-        tft.fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(WHITE);
-        tft.setTextDatum(textdatum_t::top_center);
-        tft.drawString("CONTACT", x + w / 2 - 1, y + 2);
-        tft.setFont(&fonts::Font0);
+        uiSurface().fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(boardUiMonochrome() ? BG : WHITE);
+        uiSurface().setTextDatum(textdatum_t::top_center);
+        uiSurface().drawString("CONTACT", x + w / 2 - 1, y + 2);
+        uiSurface().setFont(&fonts::Font0);
         if (h.perimeter && fv.eff == csi::field::ARM_DISARMED && !fv.walk) snprintf(b, sizeof(b), "disarmed: no alarm");
         else if (h.perimeter) snprintf(b, sizeof(b), "%s", h.trend > 0 ? "est. -> BASE" : h.trend < 0 ? "est. AWAY" : "est. on links");
         else snprintf(b, sizeof(b), "sig %s", h.trend > 0 ? "CLOSING" : h.trend < 0 ? "OPENING" : "STEADY");
-        tft.drawString(b, x + w / 2 - 1, y + 20);
+        uiSurface().drawString(b, x + w / 2 - 1, y + 20);
         bool locked = millis() - s_lockMs >= 600;
         if (nMove) snprintf(b, sizeof(b), "%s x%.1f MOVE", locked ? "LOCK" : "ACQ.", h.strength);
         else snprintf(b, sizeof(b), "%s x%.1f", locked ? "LOCK" : "ACQ.", h.strength);
-        tft.drawString(b, x + w / 2 - 1, y + 31);
+        uiSurface().drawString(b, x + w / 2 - 1, y + 31);
     } else if (h.lost) {  // a silent node is never shown as CLEAR
         bool blink = (millis() / 300) & 1;
-        tft.fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(WHITE);
-        tft.setTextDatum(textdatum_t::top_center);
-        tft.drawString("NODE LOST", x + w / 2 - 1, y + 2);
-        tft.setFont(&fonts::Font0);
+        uiSurface().fillRect(x, y, w - 2, 44, blink ? RED : DKRED);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(boardUiMonochrome() ? BG : WHITE);
+        uiSurface().setTextDatum(textdatum_t::top_center);
+        uiSurface().drawString("NODE LOST", x + w / 2 - 1, y + 2);
+        uiSurface().setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%d silent > %us", h.lost, (unsigned)(perim::kLostMs / 1000));
-        tft.drawString(b, x + w / 2 - 1, y + 22);
+        uiSurface().drawString(b, x + w / 2 - 1, y + 22);
     } else if (nMove || h.hot) {
         bool blink = (millis() / 220) & 1;
-        tft.fillRect(x, y, w - 2, 44, blink ? ORANGE : DORANGE);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(BG);
-        tft.setTextDatum(textdatum_t::top_center);
-        tft.drawString("MOVEMENT", x + w / 2 - 1, y + 2);
-        tft.setFont(&fonts::Font0);
+        uiSurface().fillRect(x, y, w - 2, 44, blink ? ORANGE : DORANGE);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(BG);
+        uiSurface().setTextDatum(textdatum_t::top_center);
+        uiSurface().drawString("MOVEMENT", x + w / 2 - 1, y + 2);
+        uiSurface().setFont(&fonts::Font0);
         snprintf(b, sizeof(b), "%s", nMove ? "grid cells lit" : "hot links");
-        tft.drawString(b, x + w / 2 - 1, y + 22);
+        uiSurface().drawString(b, x + w / 2 - 1, y + 22);
     } else if (nOcc) {
-        tft.fillRect(x, y, w - 2, 44, DORANGE);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(WHITE);
-        tft.setTextDatum(textdatum_t::top_center);
-        tft.drawString("OCCUPIED", x + w / 2 - 1, y + 2);
-        tft.setFont(&fonts::Font0);
-        tft.drawString("low motion est.", x + w / 2 - 1, y + 22);
+        uiSurface().fillRect(x, y, w - 2, 44, DORANGE);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(boardUiMonochrome() ? BG : WHITE);
+        uiSurface().setTextDatum(textdatum_t::top_center);
+        uiSurface().drawString("OCCUPIED", x + w / 2 - 1, y + 2);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().drawString("low motion est.", x + w / 2 - 1, y + 22);
     } else {
-        tft.drawRect(x, y, w - 2, 44, GREY);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(GREY, BG);
-        tft.setTextDatum(textdatum_t::top_center);
-        tft.drawString("CLEAR", x + w / 2 - 1, y + 12);
+        uiSurface().drawRect(x, y, w - 2, 44, GREY);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(GREY, BG);
+        uiSurface().setTextDatum(textdatum_t::top_center);
+        uiSurface().drawString(s.state==Presence::NoSignal ? "NO SIGNAL" : "CLEAR", x + w / 2 - 1, y + 12);
     }
 
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(GREY, BG);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(GREY, BG);
     if (h.perimeter) {
         const char* us = perim::unitLenSuffix(s_pm.units);
         const char* ua = perim::unitAreaSuffix(s_pm.units);
@@ -1106,22 +1186,22 @@ static void drawHudPanel(const app::Snapshot& s) {
             snprintf(b, sizeof(b), "A %.1f %s  P %.1f %s",
                      perim::toDispArea(s_pm.areaM2, s_pm.units), ua,
                      perim::toDispLen(s_pm.perimM, s_pm.units), us);
-            tft.drawString(b, x, y + 56);
-            tft.drawString(s_pm.metricCalibrated ? "est. +/- (RSSI/tape)" : "uncal. est. +/-", x, y + 66);
+            uiSurface().drawString(b, x, y + 56);
+            uiSurface().drawString(s_pm.metricCalibrated ? "est. +/- (RSSI/tape)" : "uncal. est. +/-", x, y + 66);
         } else {
-            tft.drawString("range uncal. est.", x, y + 56);
-            tft.drawString("CAL at a known dist", x, y + 66);
+            uiSurface().drawString("range uncal. est.", x, y + 56);
+            uiSurface().drawString("CAL at a known dist", x, y + 66);
         }
         const char* vn = s_pm.view == perim::VIEW_LINKS ? "links" : s_pm.view == perim::VIEW_GRID ? "grid" : "both";
         snprintf(b, sizeof(b), "%s %s", s_pm.shape == perim::SHAPE_AUTO ? "auto" : perim::shapeName(s_pm.shape), vn);
-        tft.drawString(b, x, y + 77);
-        tft.drawString("grid approx./density", x, y + 87);
-        tft.drawString("brg rel n1, not sense", x, y + 97);
+        uiSurface().drawString(b, x, y + 77);
+        uiSurface().drawString("grid approx./density", x, y + 87);
+        uiSurface().drawString("brg rel n1, not sense", x, y + 97);
         if (s_pm.waiting()) {
-            tft.setTextColor(AMBER, BG);
+            uiSurface().setTextColor(AMBER, BG);
             snprintf(b, sizeof(b), "waiting %d live", s_pm.liveCount());
-            tft.drawString(b, x, y + 107);
-            tft.setTextColor(GREY, BG);
+            uiSurface().drawString(b, x, y + 107);
+            uiSurface().setTextColor(GREY, BG);
         }
         const char* pl = s_hp == HP_IDLE ? "PLACE" : s_hp == HP_PICK ? "PICK.." : "TAP MAP";
         button(x, 156, 56, 22, s_pm.units == perim::UNIT_FT ? "FT" : "M", GREY);
@@ -1137,13 +1217,16 @@ static void drawHudPanel(const app::Snapshot& s) {
 static void drawHud(const app::Snapshot& s) {
     static uint32_t lastMap = 0, lastPanel = 0;
     if (!s_hud.getBuffer()) {
-        s_hud.setColorDepth(4);
-        if (!s_hud.createSprite(kHudW, kHudH)) {
-            tft.setTextColor(RED, BG);
-            tft.drawString("HUD: out of memory", 10, 120);
+        if (!attachUiSprite(s_hud,kHudW,kHudH)) {
+            static uint32_t lastWarn=0;
+            if(millis()-lastWarn>1000) {lastWarn=millis();Serial.printf("# HUD allocation failed: heap=%u max=%u\n",(unsigned)ESP.getFreeHeap(),(unsigned)ESP.getMaxAllocHeap());}
+            uiSurface().clearClipRect();
+            uiSurface().setFont(&fonts::Font2);
+            uiSurface().setTextDatum(textdatum_t::top_left);
+            uiSurface().setTextColor(RED, BG);
+            uiSurface().drawString("HUD: out of memory", 10, 120);
             return;
         }
-        s_hud.createPalette();
         hudPalette();
     }
     uint32_t now = millis();
@@ -1196,42 +1279,44 @@ static void touchHud(int x, int y) {
 // ---------- public ----------
 static void splashContent() {
     wordmark(8, 8, 2);
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(DIM);
-    tft.setTextDatum(textdatum_t::top_right);
-    tft.drawString("v" CSI_SENSE_VERSION, 312, 10);
-    tft.drawRect(4, 34, 312, 152, DORANGE);  // frame with orange corner brackets
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(DIM);
+    uiSurface().setTextDatum(textdatum_t::top_right);
+    uiSurface().drawString("v" CSI_SENSE_VERSION, 312, 10);
+    uiSurface().drawRect(4, 34, 312, 152, DORANGE);  // frame with orange corner brackets
     for (int k = 0; k < 4; k++) {
         int x = k & 1 ? 315 : 4, y = k & 2 ? 185 : 34, dx = k & 1 ? -1 : 1, dy = k & 2 ? -1 : 1;
-        tft.drawFastHLine(dx > 0 ? x : x - 13, y, 14, ORANGE);
-        tft.drawFastVLine(x, dy > 0 ? y : y - 13, 14, ORANGE);
+        uiSurface().drawFastHLine(dx > 0 ? x : x - 13, y, 14, ORANGE);
+        uiSurface().drawFastVLine(x, dy > 0 ? y : y - 13, 14, ORANGE);
     }
-    tft.setTextDatum(textdatum_t::middle_center);
-    tft.setFont(&fonts::Font4);
-    tft.setTextColor(ORANGE);
-    tft.drawString("CYD-CSI-SENSE", 160, 74);
-    tft.setFont(&fonts::Font2);
-    tft.setTextColor(TEXT);
-    tft.drawString("by JMSCNC", 160, 100);
-    tft.setTextColor(RED);
-    tft.drawString("Spin the stock. Read the signal.", 160, 124);
+    uiSurface().setTextDatum(textdatum_t::middle_center);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextColor(ORANGE);
+    uiSurface().drawString("S3NS3M31", 160, 62);
+    uiSurface().setFont(&fonts::efontCN_24);
+    uiSurface().drawString("感美",160,86);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(TEXT);
+    uiSurface().drawString("CYD-CSI-SENSE by JMSCNC", 160, 110);
+    uiSurface().setTextColor(RED);
+    uiSurface().drawString("Wi-Fi CSI / field sensing", 160, 132);
     // the "signal": grey where quiet, orange -> red where it swings
     for (int x = 40; x < 280; x++) {
         float t = (x - 40) / 240.0f, a = sinf(t * 3.14f);
         int y = 150 + (int)(8 * sinf(t * 18) * a);
         uint16_t c = ramp(a * 2.6f);
-        tft.drawPixel(x, y, c);
-        tft.drawPixel(x, y + 1, c);
+        uiSurface().drawPixel(x, y, c);
+        uiSurface().drawPixel(x, y + 1, c);
     }
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(TEXT);
-    tft.drawString("Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com)", 160, 176);
-    tft.setTextColor(GREY);
-    tft.drawString("GPL-3.0-or-later, keep this attribution (see NOTICE.md)", 160, 196);
-    tft.drawString("jmscnc.com  patreon.com/cw/jmscnc  x.com/stungod", 160, 208);
-    tft.drawString("youtube.com/@revjmoney  buymeacoffee.com/revjmoney", 160, 220);
-    tft.setTextColor(DIM);
-    tft.drawString("for use in your own home only", 160, 232);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(TEXT);
+    uiSurface().drawString("Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com)", 160, 176);
+    uiSurface().setTextColor(GREY);
+    uiSurface().drawString("GPL-3.0-or-later, keep this attribution (see NOTICE.md)", 160, 196);
+    uiSurface().drawString("jmscnc.com  patreon.com/cw/jmscnc  x.com/stungod", 160, 208);
+    uiSurface().drawString("youtube.com/@revjmoney  buymeacoffee.com/revjmoney", 160, 220);
+    uiSurface().setTextColor(DIM);
+    uiSurface().drawString("for use in your own home only", 160, 232);
 }
 
 // boot / about screen with a scanline sweep: each 6 px band is revealed under an orange line
@@ -1242,42 +1327,62 @@ void splash() {
         tft.setBrightness(255);
         retroBootSplash(csi::trip::kBootSplashMs + 400);
     }
-    tft.fillScreen(BG);
+    boardBeginUiFrame(app::perimTheme()==app::THEME_RETRO);
+    uiSurface().fillScreen(BG);
     for (int y = 0; y < 240; y += 6) {
-        tft.fillRect(0, y, 320, 6, BG);
-        tft.setClipRect(0, y, 320, 6);
+        uiSurface().fillRect(0, y, 320, 6, BG);
+        uiSurface().setClipRect(0, y, 320, 6);
         splashContent();
-        tft.clearClipRect();
+        uiSurface().clearClipRect();
         if (y + 6 < 240) {
-            tft.drawFastHLine(0, y + 6, 320, ORANGE);
-            if (y + 7 < 240) tft.drawFastHLine(0, y + 7, 320, DORANGE);
+            uiSurface().drawFastHLine(0, y + 6, 320, ORANGE);
+            if (y + 7 < 240) uiSurface().drawFastHLine(0, y + 7, 320, DORANGE);
         }
         delay(12);  // ~0.5 s sweep
     }
-    tft.fillRect(0, 234, 320, 6, BG);
-    tft.setClipRect(0, 234, 320, 6);
+    uiSurface().fillRect(0, 234, 320, 6, BG);
+    uiSurface().setClipRect(0, 234, 320, 6);
     splashContent();
-    tft.clearClipRect();
+    uiSurface().clearClipRect();
     s_full = true;
 }
 
-// only the open screen's sprite is allocated (waterfall 25 KB, HUD 20 KB)
+// Only one sprite view may attach to the shared storage at a time.
 static void spritesFor(Screen scr) {
+    tft.waitDMA();
     if (scr != SCR_WAVE && s_wf.getBuffer()) s_wf.deleteSprite();
     if (scr != SCR_HUD && s_hud.getBuffer()) s_hud.deleteSprite();
     if (scr == SCR_WAVE && !s_wf.getBuffer()) {
-        s_wf.setColorDepth(4);
-        if (s_wf.createSprite(kWfW, kWfH)) {
-            s_wf.createPalette();
+        if (attachUiSprite(s_wf,kWfCols,kWfRows)) {
             heatPalette();
             s_wf.fillScreen(0);
         }
     }
 }
 
+void testSprites(){
+    bool ok=true;
+    for(int i=0;i<100 && ok;i++){
+        spritesFor(SCR_HUD);
+        ok=attachUiSprite(s_hud,kHudW,kHudH);
+        if(ok){s_hud.fillScreen(uint8_t(15));ok=s_spritePixels[kHudW*kHudH/2-1]==0xff;}
+        spritesFor(SCR_WAVE);
+        ok=ok && s_wf.getBuffer()==s_spritePixels;
+        if(ok){s_wf.fillScreen(uint8_t(8));ok=s_spritePixels[kWfCols*kWfRows/2-1]==0x88;}
+        spritesFor(SCR_SETUP);
+        if(s_spritePixels)for(int j=0;j<4;j++)ok=ok && s_spritePixels[kSpriteBytes-4+j]==0xa5;
+        delay(1);
+    }
+    spritesFor(s_scr);s_full=true;
+    Serial.printf("# sprite test: %s, 100 HUD/WAVE swaps, guard=%s heap=%u largest8=%u largestDMA=%u\n",
+                  ok?"PASS":"FAIL",ok?"ok":"failed",(unsigned)ESP.getFreeHeap(),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+}
+
 void begin() {
+    if(!credentials().setupDone) setupWizardOpen();
     s_full = true;
-    nodeUiBegin();
 }
 
 // ---- ui::loop helpers ----
@@ -1402,7 +1507,7 @@ static void retroHudMap(csi::bitbit::BitFb& f, bool lost) {
 // PERIMETER retro theme on the HUD tab: colour HUD underneath (same touch targets), then
 // the 1-bit overlay: alert sequence on a real alarm / walk-test trip, else the calm map
 static void drawRetroHud(const app::Snapshot& s) {
-    drawHud(s);  // keep PLACE/AUTO hit targets in the same coordinates (color underlay)
+    buildHud(s);  // fullscreen alarm only; normal HUD uses the unchanged screen layout
     // 1-bit overlay of the same map, phosphor + scanlines, still animated
     using namespace csi::bitbit;
     BitFb& f = retroFb();
@@ -1413,7 +1518,7 @@ static void drawRetroHud(const app::Snapshot& s) {
     app::fieldView(fv);
     // The full stick-figure / critter alert only plays for a real alarm (ARMED) or a
     // walk-test trip; DISARMED / QUIET keep the calm retro map.
-    bool contact = s_h.contact && (fv.alarm || (fv.walk && fv.lastTripAgeMs < 4000));
+    bool contact = fv.alarm || (fv.walk && fv.lastTripAgeMs < 4000);
     if (contact && !wasContact) critterSeed = esp_random() | 1;
     if (contact && !wasContact) contactSince = millis();
     bool lost = !contact && wasContact;
@@ -1444,20 +1549,34 @@ static void drawScreen(const app::Snapshot& s) {
         case SCR_SETUP: drawSetup(s); break;
         default: break;
     }
-    if (retroBusy()) retroBlit();
+
 }
 
 void loop() {
-    static uint32_t lastDraw = 0;
+    if(!runtime::drawingAllowed())return;
     static bool wasDown = false;
+    if(boardBeginUiFrame(app::perimTheme()==app::THEME_RETRO))s_full=true;
+    if(setupWizardLoop()) { boardEndUiFrame();s_full=true; return; }
     app::Snapshot s;
     app::engineSnapshot(s);
-    app::fieldLoop();  // queued output config (PC_OUT / web) applied off the WiFi task
+    app::FieldView testView;
+    app::fieldView(testView);
+    if(testView.displayTest && (!app::perimActive() || app::perimIsMaster())) {
+        if(!runtime::takeFrame()){boardSkipUiFrame();return;}
+        nodeUiDisplayTest(app::perimTheme()==app::THEME_COLOR);
+        boardEndUiFrame();
+        s_full=true;
+        return;
+    }
+    if(app::perimTheme()==app::THEME_COLOR) retroRelease();
+    // queued output config (PC_OUT / web) applied off the WiFi task
 
     // A CYD that is a perimeter follower (or still electing) shows the 1-bit node screen.
     if (s.mode == MODE_PERIMETER && app::perimActive() && !app::perimIsMaster()) {
+        if(!runtime::takeFrame()){boardSkipUiFrame();return;}
         nodeUiSetEnabled(csi::perim::nodeDisplayOn());
         nodeUiLoop();
+        boardEndUiFrame();
         return;
     }
 
@@ -1467,18 +1586,19 @@ void loop() {
         fieldUiFullscreenLoop(down && !wasDown, tx, ty);
         wasDown = down;
         if (!fieldUiFullscreen()) s_full = true;
-        else return;
+        else {boardEndUiFrame();return;}
     }
     if (down && !wasDown) loopTouch(tx, ty, s);
     wasDown = down;
 
-    if (millis() - lastDraw < (uint32_t)kFrameMs && !s_full) return;
-    lastDraw = millis();
-    if (s_full) { spritesFor(s_scr); tft.fillScreen(BG); tabs(); }
+    if(!runtime::takeFrame(s_full)){boardSkipUiFrame();return;}
+    if (s_full) { uiSurface().clearClipRect(); uiSurface().setTextSize(1); spritesFor(s_scr); uiSurface().fillScreen(BG); tabs(); }
     statusLine(s);
-    if (s.mode == MODE_PERIMETER && app::perimTheme() == app::THEME_RETRO && s_scr == SCR_HUD) drawRetroHud(s);
-    else drawScreen(s);
-    s_full = false;
+    if(app::perimTheme()==app::THEME_RETRO && s_scr==SCR_HUD && s.mode==MODE_PERIMETER && (testView.alarm || (testView.walk && testView.lastTripAgeMs<4000))) {
+        boardCancelUiFrame();drawRetroHud(s);s_full=true;return;
+    }
+    drawScreen(s);
+    boardEndUiFrame();s_full = false;
 }
 
 }  // namespace ui

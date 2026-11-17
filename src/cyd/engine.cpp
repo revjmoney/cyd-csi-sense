@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "engine.h"
 
 #include <Arduino.h>
@@ -28,7 +29,7 @@ static QueueHandle_t s_q;
 static LinkFrontEnd s_fe[kNumLinks];        // [1] unused on the CYD (helper does it)
 static LinkTracker* s_links;                // heap: ~17 KB each, too big for .bss
 static PresenceEngine s_pe;
-static ZoneModel& s_zones = *new ZoneModel;  // heap (~28 KB)
+static ZoneModel* s_zones=nullptr;  // enabled only in classic sensing modes
 static SemaphoreHandle_t s_zoneMux;
 static portMUX_TYPE s_snapMux = portMUX_INITIALIZER_UNLOCKED;
 static Snapshot s_snap;
@@ -64,9 +65,9 @@ static int s_recN = 0;
 static constexpr uint32_t kRecCountdownMs = 3000;
 
 Settings& settings() { return S; }
-ZoneModel& zones() { return s_zones; }
-void zonesLock() { xSemaphoreTake(s_zoneMux, portMAX_DELAY); }
-void zonesUnlock() { xSemaphoreGive(s_zoneMux); }
+ZoneModel* zones() { return s_zones; }
+void zonesLock() { if(s_zoneMux)xSemaphoreTake(s_zoneMux, portMAX_DELAY); }
+void zonesUnlock() { if(s_zoneMux)xSemaphoreGive(s_zoneMux); }
 
 static bool macEq(const volatile uint8_t* a, const uint8_t* b) {
     for (int i = 0; i < 6; i++) if (a[i] != b[i]) return false;
@@ -100,37 +101,54 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
 static const char* kZoneFile = "/zones.bin";
 static constexpr uint32_t kZoneMagic = 0x5a4e4531;  // "ZNE1"
 
+static bool validZoneHeader(const uint32_t* header){
+    return header[0]==kZoneMagic && header[1]==(uint32_t)kZoneDims && header[2]>0 && header[2]<=(uint32_t)kMaxZones;
+}
+static void zonesRestore(ZoneModel& model){
+    File f=LittleFS.open(kZoneFile,"r");if(!f)return;
+    uint32_t header[3];
+    if(f.read((uint8_t*)header,sizeof(header))==sizeof(header) && validZoneHeader(header)){
+        int n=0;
+        for(uint32_t i=0;i<header[2];i++)
+            if(f.read((uint8_t*)&model.zones[n],sizeof(Zone))==sizeof(Zone))n++;
+        model.count=n;model.retrain();
+    }
+}
+static bool zonesEnsure(){
+    if(S.mode==MODE_PERIMETER || !s_zoneMux)return false;
+    zonesLock();
+    if(!s_zones){
+        s_zones=runtime::make<ZoneModel>(runtime::Memory::Zones);
+        if(s_zones)zonesRestore(*s_zones);
+    }
+    bool ready=s_zones!=nullptr;zonesUnlock();return ready;
+}
+
 static void zonesSave() {
+    if(!s_zones)return;
     File f = LittleFS.open(kZoneFile, "w");
     if (!f) return;
-    uint32_t hdr[3] = {kZoneMagic, (uint32_t)kZoneDims, s_zones.count};
+    uint32_t hdr[3] = {kZoneMagic, (uint32_t)kZoneDims, s_zones->count};
     f.write((const uint8_t*)hdr, sizeof(hdr));
-    for (int z = 0; z < s_zones.count; z++) f.write((const uint8_t*)&s_zones.zones[z], sizeof(Zone));
+    for (int z = 0; z < s_zones->count; z++) f.write((const uint8_t*)&s_zones->zones[z], sizeof(Zone));
     f.close();
 }
 
 static void zonesLoad() {
-    s_zones.count = 0;
-    File f = LittleFS.open(kZoneFile, "r");
-    if (!f) return;
-    uint32_t hdr[3];
-    if (f.read((uint8_t*)hdr, sizeof(hdr)) == sizeof(hdr) && hdr[0] == kZoneMagic && hdr[1] == (uint32_t)kZoneDims &&
-        hdr[2] <= (uint32_t)kMaxZones) {
-        int n = 0;
-        for (uint32_t z = 0; z < hdr[2]; z++)
-            if (f.read((uint8_t*)&s_zones.zones[n], sizeof(Zone)) == sizeof(Zone)) n++;
-        s_zones.count = n;
-        s_zones.retrain();
-    }
-    f.close();
+    if(S.mode==MODE_PERIMETER)return;
+    File f=LittleFS.open(kZoneFile,"r");if(!f)return;
+    uint32_t header[3];
+    bool saved=f.read((uint8_t*)header,sizeof(header))==sizeof(header) && validZoneHeader(header);
+    f.close();if(saved)zonesEnsure();
 }
 
 int zoneAdd(const char* name, uint16_t x, uint16_t y) {
+    if(!zonesEnsure())return -1;
     zonesLock();
     int idx = -1;
-    if (s_zones.count < kMaxZones) {
-        idx = s_zones.count++;
-        Zone& z = s_zones.zones[idx];
+    if (s_zones->count < kMaxZones) {
+        idx = s_zones->count++;
+        Zone& z = s_zones->zones[idx];
         memset(&z, 0, sizeof(z));
         strncpy(z.name, name, kZoneNameLen - 1);
         z.x = x;
@@ -142,25 +160,28 @@ int zoneAdd(const char* name, uint16_t x, uint16_t y) {
 }
 
 void zoneDelete(int idx) {
+    if(!s_zones)return;
     zonesLock();
-    if (idx >= 0 && idx < s_zones.count) {
-        for (int i = idx; i < s_zones.count - 1; i++) s_zones.zones[i] = s_zones.zones[i + 1];
-        s_zones.count--;
-        s_zones.retrain();
+    if (idx >= 0 && idx < s_zones->count) {
+        for (int i = idx; i < s_zones->count - 1; i++) s_zones->zones[i] = s_zones->zones[i + 1];
+        s_zones->count--;
+        s_zones->retrain();
         zonesSave();
     }
     zonesUnlock();
 }
 
 void zonesClear() {
+    if(!s_zones){LittleFS.remove(kZoneFile);return;}
     zonesLock();
-    s_zones.count = 0;
+    s_zones->count = 0;
     zonesSave();
     zonesUnlock();
 }
 
 bool zoneRecord(int idx) {
-    if (idx < 0 || idx >= s_zones.count) return false;
+    if(!s_zones)return false;
+    if (idx < 0 || idx >= s_zones->count) return false;
     s_recCancel = false;
     s_recStart = millis();
     s_recLastSample = 0;
@@ -299,26 +320,28 @@ static void pipelineTask(void*) {
             ZoneVec v;
             makeZoneVec(s_links, v);
             zonesLock();
-            if (po.state == Presence::Still || po.state == Presence::Moving) s_zr = classifyZone(s_zones, v);
-            else s_zr = ZoneResult();
-            // recording
-            int rz = s_recZone;
-            if (rz >= 0) {
-                if (s_recCancel || rz >= s_zones.count) {
-                    s_recZone = -1;
-                } else if (now - s_recStart >= kRecCountdownMs && v.mask) {
-                    Zone& Z = s_zones.zones[rz];
-                    if (s_recN == 0) Z.n = 0;
-                    Z.s[Z.n++] = v;
-                    s_recN++;
-                    if (Z.n >= kZoneSamples) {
-                        s_zones.retrain();
-                        zonesSave();
+            if(s_zones){
+                if (po.state == Presence::Still || po.state == Presence::Moving) s_zr = classifyZone(*s_zones, v);
+                else s_zr = ZoneResult();
+                // recording
+                int rz = s_recZone;
+                if (rz >= 0) {
+                    if (s_recCancel || rz >= s_zones->count) {
                         s_recZone = -1;
-                        if (S.csvMode) Serial.printf("# zone '%s' recorded (%d samples)\n", Z.name, Z.n);
+                    } else if (now - s_recStart >= kRecCountdownMs && v.mask) {
+                        Zone& Z = s_zones->zones[rz];
+                        if (s_recN == 0) Z.n = 0;
+                        Z.s[Z.n++] = v;
+                        s_recN++;
+                        if (Z.n >= kZoneSamples) {
+                            s_zones->retrain();
+                            zonesSave();
+                            s_recZone = -1;
+                            if (S.csvMode) Serial.printf("# zone '%s' recorded (%d samples)\n", Z.name, Z.n);
+                        }
                     }
                 }
-            }
+            }else s_zr=ZoneResult();
             zonesUnlock();
             if (S.csvMode)
                 Serial.printf("S,%u,%s,%d,%.1f,%d,%.2f,%.2f,%d,%d,%.2f,%d\n", (unsigned)now, presenceName(po.state),
@@ -444,12 +467,12 @@ static void huntTask(void*) {
 static void radioUp() {
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
-    const char* ssid = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_SSID : S.mode == MODE_ROUTER ? CFG_WIFI_SSID : "";
-    const char* pass = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_PASS : CFG_WIFI_PASS;
+    const char* ssid = S.mode == MODE_HOTSPOT ? credentials().hotspotSsid : S.mode == MODE_ROUTER ? credentials().wifiSsid : "";
+    const char* pass = S.mode == MODE_HOTSPOT ? credentials().hotspotPass : credentials().wifiPass;
     WiFi.mode(WIFI_STA);
     if (ssid && *ssid) {
         Serial.printf("[cyd] joining AP (%s mode) for the dashboard%s...\n", modeName(S.mode),
-                      S.mode == MODE_HOTSPOT ? " and hotspot pings" : "");
+                      " and sensing pings");
         WiFi.begin(ssid, pass);
         uint32_t t0 = millis();
         while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(100);
@@ -459,7 +482,10 @@ static void radioUp() {
         configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // wall clock for event timestamps (UTC; tz from the dashboard)
         S.channel = WiFi.channel();
         if (macIsZero(S.apBssid)) memcpy(S.apBssid, WiFi.BSSID(), 6);
-        if (S.mode == MODE_HOTSPOT) radioPingStart((uint32_t)WiFi.gatewayIP(), S.pingHz < 50 ? 50 : S.pingHz);
+        // A lone receiver needs regular packets too: quiet routers otherwise
+        // leave CSI timing dependent on unrelated household traffic.
+        if (!radioPingStart((uint32_t)WiFi.gatewayIP(), S.pingHz < 50 ? 50 : S.pingHz))
+            Serial.println("# sensing pings unavailable; CSI depends on existing AP traffic");
     } else {
         // dashboard soft-AP on the sensing channel (beacons only add another quiet transmitter)
         uint8_t m[6];
@@ -469,7 +495,7 @@ static void radioUp() {
         uint8_t ch = S.channel >= 1 && S.channel <= 13 ? S.channel : 6;
         WiFi.disconnect(false, false);
         WiFi.mode(WIFI_AP_STA);
-        s_softAp = WiFi.softAP(apName, CFG_STANDALONE_AP_PASS, ch, 0, 2);
+        s_softAp = WiFi.softAP(apName, credentials().apPass, ch, 0, 2);
         radioSetChannel(ch);
     }
     esp_wifi_set_ps(WIFI_PS_NONE);
@@ -486,11 +512,14 @@ static void radioUp() {
 // PERIMETER: the base runs the perimeter node + map; this task feeds the shared Snapshot
 struct PerimSnapCtx {
     perim::ContactEst c;
-    int nodes, links;
+    int nodes, links, freshLinks;
 };
 static void perimSnapPeek(perim::PerimMap& m, void* ctx) {
     PerimSnapCtx* p = (PerimSnapCtx*)ctx;
     p->c = m.contact;
+    p->freshLinks=0;
+    uint32_t now=millis();
+    for(const auto& link:m.links) if(link.used && ((link.tAB && now-link.tAB<3500)||(link.tBA && now-link.tBA<3500)))p->freshLinks++;
     p->nodes = m.nodeCount();
     p->links = m.linkCount();
 }
@@ -507,7 +536,7 @@ static void perimSnapTask(void*) {
         Snapshot sn = {};
         uint32_t calMs = perim::PerimLink::kWarmMs + perim::PerimLink::kCalMs;
         sn.calibPct = now < calMs + 3000 ? (int)(now * 100 / (calMs + 3000)) : 100;
-        sn.state = sn.calibPct < 100 ? Presence::Calibrating : c.active ? Presence::Moving : Presence::Empty;
+        sn.state = px.freshLinks==0 ? Presence::NoSignal : sn.calibPct < 100 ? Presence::Calibrating : c.active ? Presence::Moving : Presence::Empty;
         sn.motionLevel = (int)(c.strength * 50 > 255 ? 255 : c.strength * 50);
         sn.contact = c.active;
         sn.contactAgeMs = c.active ? now - c.sinceMs : 0;
@@ -539,27 +568,35 @@ static void perimSnapTask(void*) {
 
 void engineBegin() {
     settingsLoad(S);
-#ifdef CSI_CYD_NODE
+#if defined(CSI_CYD_NODE) || defined(CSI_NODE_ONLY)
     S.mode = MODE_PERIMETER;
 #endif
+#ifdef CSI_ROLE_CYD
+    runtime::configure(S.mode==MODE_PERIMETER,true);
+#else
+    runtime::configure(S.mode==MODE_PERIMETER,false);
+#endif
+    perimLoadUi();
+    Serial.printf("# S3NS3M31 startup mode=%s\n", modeName(S.mode));
     s_bootMode = S.mode;
     if (S.mode == MODE_PERIMETER) {
         S.channel = CFG_PERIM_CHANNEL;
-        s_zoneMux = xSemaphoreCreateMutex();
+        s_zoneMux = static_cast<SemaphoreHandle_t>(runtime::createMutex(runtime::Mutex::Zones));
         if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
         zonesLoad();
         radioUp();  // dashboard soft-AP on the perimeter channel
         fieldInstall();  // field-test hooks on top of the map runtime (perim_base never includes field_base)
         perimBegin();
+        if(!perimActive())return;
         Serial.printf("[cyd] PERIMETER base id %04X group %08X ch %u\n", perimSelfId(), (unsigned)perimGroupId(),
                       (unsigned)CFG_PERIM_CHANNEL);
-        xTaskCreatePinnedToCore(perimSnapTask, "psnap", 4096, nullptr, 4, nullptr, 1);
+        runtime::startTask(runtime::Task::Snapshot,perimSnapTask);
         return;
     }
-    s_links = new LinkTracker[kNumLinks];
-    s_zoneMux = xSemaphoreCreateMutex();
+    s_links = runtime::makeArray<LinkTracker>(runtime::Memory::ClassicLinks,kNumLinks);
+    if(!s_links){Serial.println("# resource fault: sensing buffers unavailable");return;}
+    s_zoneMux = static_cast<SemaphoreHandle_t>(runtime::createMutex(runtime::Mutex::Zones));
     if (!LittleFS.begin(true)) Serial.println("[cyd] LittleFS mount failed");
-    zonesLoad();
     radioUp();
     // A lone, unconfigured control center can use ambient AP frames without a helper.
     // Keep SETUP > SCAN available so the operator can choose a different authorized AP.
@@ -577,14 +614,16 @@ void engineBegin() {
             Serial.printf("# solo: using strongest AP on channel %u; SETUP > SCAN to change\n", S.channel);
         }
     }
-    s_q = xQueueCreate(48, sizeof(RawCsi));
+    s_q = static_cast<QueueHandle_t>(runtime::createQueue(runtime::Queue::ClassicCsi,sizeof(RawCsi)));
+    if(!s_q){Serial.println("# resource fault: CSI queue unavailable");return;}
     radioCsiStart(s_q, linkFilter);
     radioPromiscuous(true);
     if (!radioEspNowStart(onEspNow)) Serial.println("[cyd] ESP-NOW init failed");
     s_pe.begin(millis(), (uint32_t)S.baselineSec * 1000);
-    xTaskCreatePinnedToCore(pipelineTask, "pipe", 8192, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(cfgTask, "cfg", 3072, nullptr, 4, nullptr, 1);
-    xTaskCreatePinnedToCore(huntTask, "hunt", 2048, nullptr, 2, nullptr, 1);
+    runtime::startTask(runtime::Task::Pipeline,pipelineTask);
+    runtime::startTask(runtime::Task::Config,cfgTask);
+    runtime::startTask(runtime::Task::Hunt,huntTask);
+    zonesLoad();
 }
 
 void settingsApplyLive() {
@@ -635,6 +674,8 @@ static bool fieldSerial(const char* line) {
     float f1, f2;
     int i1, pin;
     char kind[12], low[8];
+    if (!strcmp(line, "displaytest")) {fieldDisplayTest(false);return true;}
+    if (!strcmp(line, "alerttest")) {fieldDisplayTest(true);return true;}
     if (!strcmp(line, "arm")) fieldArm(ARM_ARMED);
     else if (!strcmp(line, "disarm")) fieldArm(ARM_DISARMED);
     else if (!strcmp(line, "quiet")) fieldArm(ARM_QUIET);
@@ -665,7 +706,8 @@ static bool fieldSerial(const char* line) {
     } else if (!strcmp(line, "events clear")) fieldClearLog();
     else if (!strcmp(line, "events")) {
         static Event* ev = nullptr;
-        if (!ev) ev = new Event[kLogMax];
+        if (!ev) ev = runtime::makeArray<Event>(runtime::Memory::SerialEvents,kLogMax);
+        if(!ev){Serial.println("# event scratch unavailable");return true;}
         int n = fieldEvents(ev, kLogMax);
         char row[160];
         csvHeader(row, sizeof(row));
@@ -683,8 +725,19 @@ static bool fieldSerial(const char* line) {
     return true;
 }
 
-// serial commands for offline work (label rows, change CSV mode)
-void engineSerialCommand(const char* line) {
+static bool serialDiagnostics(const char* line) {
+    if(!strcmp(line,"resources")){runtime::report();return true;}
+    if(!strcmp(line,"diagnostics")) {
+        Snapshot snapshot; engineSnapshot(snapshot);
+        FieldView view; fieldView(view);
+        auto heap8=runtime::usableHeap();
+        Serial.printf("# diagnostics state=%s mode=%s channel=%u master=%u node=%u heap=%u maxBlock=%u usable8=%u largest8=%u CSI=%u dropped=%u setupDone=%u displayTest=%u style=%s\n",presenceName(snapshot.state),modeName(S.mode),snapshot.channel,perimIsMaster(),perimNodeNum(),(unsigned)ESP.getFreeHeap(),(unsigned)ESP.getMaxAllocHeap(),(unsigned)heap8.freeBytes,(unsigned)heap8.largestBlock,(unsigned)snapshot.csiSeen,(unsigned)snapshot.csiDropped,credentials().setupDone,view.displayTest,perimTheme()==THEME_COLOR?"color":"1-bit");
+        return true;
+    }
+    return false;
+}
+
+static bool serialSettings(const char* line) {
     int v;
     if (sscanf(line, "csv %d", &v) == 1 && v >= 0 && v <= 2) { S.csvMode = v; settingsSave(S); }
     else if (!strncmp(line, "label ", 6)) { strncpy(s_label, line + 6, sizeof(s_label) - 1); s_label[sizeof(s_label) - 1] = 0; }
@@ -693,7 +746,13 @@ void engineSerialCommand(const char* line) {
     else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; S.channel = v == MODE_STANDALONE ? CFG_STANDALONE_CHANNEL : v == MODE_PERIMETER ? CFG_PERIM_CHANNEL : S.channel; settingsApplyRestart(); }
     else if (sscanf(line, "chan %d", &v) == 1 && v >= 1 && v <= 13) { S.channel = v; settingsApplyRestart(); }
     else if (!strcmp(line, "factory")) { settingsDefaults(S); settingsSave(S); zonesClear(); ESP.restart(); }
-    else if (!strncmp(line, "shape ", 6)) {
+    else return false;
+    return true;
+}
+
+static bool serialLayout(const char* line) {
+    int v;
+    if (!strncmp(line, "shape ", 6)) {
         perim::LayoutShape sh = perim::shapeFromName(line + 6);
         perimSetShape(sh, perimCircleN());
         Serial.printf("# shape %s\n", perim::shapeName(sh));
@@ -712,32 +771,62 @@ void engineSerialCommand(const char* line) {
         perimSetGrid(perim::GRID_SQUARE, 0, 0, 0);
     } else if (!strcmp(line, "grid pie")) {
         perimSetGrid(perim::GRID_PIE, 0, 0, 0);
-    } else {
-        unsigned id, sl, x, y, idb;
-        char mac[24];
-        float d, rssi, deg;
-        int n;
-        if (sscanf(line, "slot %x %u", &id, &sl) == 2) perimAssignSlot((uint16_t)id, (int)sl);
-        else if (sscanf(line, "unslot %x", &id) == 1) perimAssignSlot((uint16_t)id, -1);
-        else if (sscanf(line, "slotmac %23s %u", mac, &sl) == 2) {
-            uint8_t m[6];
-            if (parseMac(mac, m)) perimAssignSlot(perim::nodeIdFromMac(m), (int)sl);
-        } else if (sscanf(line, "place %x %u %u", &id, &x, &y) == 3) perimPlace((uint16_t)id, (int)x, (int)y);
-        else if (!strcmp(line, "theme color")) perimSetTheme(THEME_COLOR);
-        else if (!strcmp(line, "theme retro")) perimSetTheme(THEME_RETRO);
-        else if (!strcmp(line, "display all on")) perimSetDisplays(0, true);
-        else if (!strcmp(line, "display all off")) perimSetDisplays(0, false);
-        else if (sscanf(line, "display %x %d", &id, &v) == 2) perimSetDisplays((uint16_t)id, v != 0);
-        else if (sscanf(line, "bearing %f", &deg) == 1) perimSetBearing(deg);
-        else if (sscanf(line, "orient %f", &deg) == 1) perim::nodeSetOrient(deg);
-        else if (sscanf(line, "cal %f %f", &d, &rssi) == 2) perimCalibrate(d, rssi);
-        else if (sscanf(line, "tape %x %x %f", &id, &idb, &d) == 3) perimSetTape((uint16_t)id, (uint16_t)idb, d);
-        else if (sscanf(line, "untape %x %x", &id, &idb) == 2) perimClearTape((uint16_t)id, (uint16_t)idb);
-        else if (sscanf(line, "gridn %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_SQUARE, (uint8_t)n, 0, 0);
-        else if (sscanf(line, "wedges %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_PIE, 0, (uint8_t)n, 0);
-        else if (sscanf(line, "rings %d", &n) == 1 && n >= 1) perimSetGrid(perimGridKind() == perim::GRID_PIE ? perim::GRID_PIE : perim::GRID_PIE, 0, 0, (uint8_t)n);
-        else if (fieldSerial(line)) {}
-        else Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | "
+    } else return false;
+    return true;
+}
+
+static bool serialPlacement(const char* line) {
+    unsigned id, sl, x, y;
+    char mac[24];
+    if (sscanf(line, "slot %x %u", &id, &sl) == 2) perimAssignSlot((uint16_t)id, (int)sl);
+    else if (sscanf(line, "unslot %x", &id) == 1) perimAssignSlot((uint16_t)id, -1);
+    else if (sscanf(line, "slotmac %23s %u", mac, &sl) == 2) {
+        uint8_t m[6];
+        if (parseMac(mac, m)) perimAssignSlot(perim::nodeIdFromMac(m), (int)sl);
+    } else if (sscanf(line, "place %x %u %u", &id, &x, &y) == 3) perimPlace((uint16_t)id, (int)x, (int)y);
+    else return false;
+    return true;
+}
+
+static bool serialDisplay(const char* line) {
+    unsigned id;
+    int v;
+    if (!strcmp(line, "theme color")) perimSetTheme(THEME_COLOR);
+    else if (!strcmp(line, "theme retro")) perimSetTheme(THEME_RETRO);
+    else if (!strcmp(line, "display all on")) perimSetDisplays(0, true);
+    else if (!strcmp(line, "display all off")) perimSetDisplays(0, false);
+    else if (sscanf(line, "display %x %d", &id, &v) == 2) perimSetDisplays((uint16_t)id, v != 0);
+    else return false;
+    return true;
+}
+
+static bool serialRanging(const char* line) {
+    unsigned id, idb;
+    float deg, d, rssi;
+    if (sscanf(line, "bearing %f", &deg) == 1) perimSetBearing(deg);
+    else if (sscanf(line, "orient %f", &deg) == 1) perim::nodeSetOrient(deg);
+    else if (sscanf(line, "cal %f %f", &d, &rssi) == 2) perimCalibrate(d, rssi);
+    else if (sscanf(line, "tape %x %x %f", &id, &idb, &d) == 3) perimSetTape((uint16_t)id, (uint16_t)idb, d);
+    else if (sscanf(line, "untape %x %x", &id, &idb) == 2) perimClearTape((uint16_t)id, (uint16_t)idb);
+    else return false;
+    return true;
+}
+
+static bool serialGrid(const char* line) {
+    int n;
+    if (sscanf(line, "gridn %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_SQUARE, (uint8_t)n, 0, 0);
+    else if (sscanf(line, "wedges %d", &n) == 1 && n >= 1) perimSetGrid(perim::GRID_PIE, 0, (uint8_t)n, 0);
+    else if (sscanf(line, "rings %d", &n) == 1 && n >= 1) perimSetGrid(perimGridKind() == perim::GRID_PIE ? perim::GRID_PIE : perim::GRID_PIE, 0, 0, (uint8_t)n);
+    else return false;
+    return true;
+}
+
+// Serial commands for offline work; handlers return false only for an unmatched command.
+void engineSerialCommand(const char* line) {
+    if (serialDiagnostics(line) || serialSettings(line) || serialLayout(line) ||
+        serialPlacement(line) || serialDisplay(line) || serialRanging(line) ||
+        serialGrid(line) || fieldSerial(line)) return;
+    Serial.println("# commands: csv 0|1|2 | label <name> | label | rebaseline | mode 0|1|2|3 | chan <1-13> | "
                             "shape auto|line|triangle|square|pentagon|hexagon|heptagon|octagon|circle | circlen N | "
                             "slot <idhex> N | unslot <idhex> | slotmac aa:bb:cc:dd:ee:ff N | auto | "
                             "units m|ft | bearing <deg> | orient <deg> | cal <m> <rssi> | tape <a> <b> <m> | "
@@ -747,7 +836,6 @@ void engineSerialCommand(const char* line) {
                             "tune <a> <b> <sens> <thr> <clearms> | tunes reset | out <pin|-1> <buzzer|piezo|relay> [low] | "
                             "outnode <idhex> <pin|-1> <kind> [low] | chirp <kind> | events | events clear | "
                             "wiz start|next|back|skip|stop | wiz cal <m> | time <epoch> <tzmin>");
-    }
 }
 
 }  // namespace app

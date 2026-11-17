@@ -36,8 +36,7 @@ static BitTrans s_tr = BT_CRT;
 static uint32_t s_trStart = 0;
 static bool s_trOn = false;
 
-// 4-bit 320x240 would be 38 KB; a 160x120 16-colour sprite is 9.6 KB and we scale in software.
-static lgfx::LGFX_Sprite s_spr(&tft);
+// Boot, alerts and normal screens share the board's fixed transfer tile.
 static constexpr uint16_t kAmber = 0xFD20;  // #FF8C00
 static constexpr uint16_t kDim = 0x6A00;    // dark amber for scanlines / dim text
 static constexpr uint16_t kBlk = 0x0000;
@@ -51,8 +50,6 @@ void nodeUiBegin() {
     fbInit(s_fa, s_from, kW, kH);
     fbInit(s_fbto, s_to, kW, kH);
     fbInit(s_fout, s_out, kW, kH);
-    s_spr.setColorDepth(16);
-    s_spr.createSprite(kW, kH);
     s_inited = true;
 }
 
@@ -94,18 +91,30 @@ void retroScanlineCrawl(BitFb& f, uint32_t nowMs) {
     fbScanlines(f, (nowMs / 80) & 1);
 }
 
-static void blitFb(const BitFb& f, uint32_t nowMs) {
-    if (!s_spr.getBuffer()) return;
-    int phase = (nowMs / 80) & 1;
-    for (int y = 0; y < kH; y++) {
-        bool dim = ((y + phase) & 1) != 0;
-        for (int x = 0; x < kW; x++) {
-            bool on = fbGet(f, x, y);
-            if (s_inv) s_spr.drawPixel(x, y, on ? kBlk : (dim ? kLGrey : kWhite));  // ink on paper for sunlight
-            else s_spr.drawPixel(x, y, on ? (dim ? kDim : kAmber) : kBlk);
+static void blitFb(const BitFb& f, uint32_t nowMs,bool boot=false,bool mono=false) {
+    boardCancelUiFrame();
+    int phase=(nowMs/80)&1;
+    uint16_t* scan=boardScanBuffer();
+    tft.startWrite();
+    for(int y=0;y<kH;y++) {
+        bool dim=((y+phase)&1)!=0;
+        uint16_t on=s_inv?kBlk:(dim?kDim:kAmber);
+        uint16_t off=s_inv?(dim?kLGrey:kWhite):kBlk;
+        if(boot){
+            off=kBlk;on=kWhite;
+            if(!mono){
+                auto channel=[](int p)->uint8_t{p%=768;return 32+(p<256?p:p<512?511-p:0)*223/255;};
+                int phase=(nowMs/4+y*3)%768;
+                on=lgfx::LovyanGFX::color565(channel(phase),channel((phase+256)%768),channel((phase+512)%768));
+            }
+        }
+        int offset=(y&1)*kW*4;
+        if(fbExpandRow2x(f,y,on,off,scan+offset,kW*4) && ((y&1) || y==kH-1)){
+            tft.pushImage(0,(y/2)*4,kW*2,(y&1)?4:2,scan);
+            tft.waitDMA();
         }
     }
-    s_spr.pushRotateZoom(&tft, 160, 120, 0, 2.0f, 2.0f);
+    tft.endWrite();
 }
 
 void retroCapture() { memcpy(s_from, s_mem, sizeof(s_mem)); }
@@ -119,6 +128,10 @@ void retroPresent(BitTrans tr) {
 
 bool retroBusy() {
     return s_trOn && (millis() - s_trStart) < transMs(s_tr);
+}
+
+void retroRelease() {
+    if(s_inited && !retroBusy()) {s_inited=false;s_trOn=false;}
 }
 
 void retroBlit() {
@@ -147,12 +160,19 @@ void retroBootSplash(uint32_t durMs) {
     if (!s_inited) nodeUiBegin();
     uint32_t t0 = millis();
     while (millis() - t0 < durMs) {
-        csi::trip::bootSplash(s_fb, millis() - t0, "v" CSI_SENSE_VERSION);
-        blitFb(s_fb, millis());
+        uint32_t elapsed=millis()-t0;
+        bool mono=app::perimTheme()==app::THEME_RETRO;
+        csi::trip::bootSplash(s_fb,elapsed,"v" CSI_SENSE_VERSION);
+        blitFb(s_fb,elapsed,true,mono);
+        if(elapsed>=2000){
+            tft.setFont(&fonts::efontCN_24);
+            tft.setTextDatum(textdatum_t::middle_center);
+            tft.setTextColor(mono?0xffff:0x07ff,0);
+            tft.drawString("感美",160,87);
+        }
         delay(16);
     }
-    if (!was) {  // give the 38 KB sprite back: the colour theme does not need it
-        s_spr.deleteSprite();
+    if (!was) {  // reset the temporary boot framebuffer state
         s_inited = false;
     }
 }
@@ -237,10 +257,10 @@ static void gatherState(NodeFrame& f) {
     retroSetInvert(f.haveSt && (ps.flags & SF_INVERT));
     f.walk = f.haveSt && (ps.flags & (SF_WALK | SF_TEST));
     f.disarmed = f.haveSt && ps.mode == csi::field::ARM_DISARMED && !f.walk;
-    f.trip = f.haveSt ? (ps.flags & SF_ALARM) != 0 : f.peak > 1.0f;
+    f.trip = f.haveSt ? (ps.flags & (SF_ALARM | SF_DISPLAY_TEST)) != 0 : f.peak > 1.0f;
     f.untrip = !f.trip && s_wasTrip;
     if (f.trip && !s_wasTrip) { s_tripSince = f.now; s_tripSeed = esp_random() | 1; }
-    if (f.untrip) retroCapture();
+    if (f.untrip && !(f.haveSt && (f.ps().flags&SF_COLOR))) retroCapture();
     s_wasTrip = f.trip;
 }
 
@@ -490,15 +510,71 @@ static void sceneIdle(const NodeFrame& f) {
     retroBlit();
 }
 
+// Full-color follower display, controlled by the master's continuously refreshed state.
+static void sceneColor(const NodeFrame& f, bool test=false) {
+    static uint32_t last=0;
+    if(f.now-last<100) return;
+    last=f.now;
+    const uint16_t orange=0xfc60, red=0xf904, grey=0xc638, green=0x07e0;
+    uiSurface().fillScreen(0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(orange,0);
+    char b[64]; snprintf(b,sizeof(b),"S3NS3M31  NODE %u",f.st.nodeNum);
+    uiSurface().drawString(b,8,4);
+    bool trip=f.trip || test;
+    uiSurface().fillRect(4,28,312,36,trip ? ((f.now/250)%2 ? red : 0x7800) : 0x1082);
+    uiSurface().setTextColor(boardUiMonochrome() && trip ? 0 : 0xffff);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().drawString(test ? "DISPLAY TEST" : trip ? "TRIPPED!" : "LINK HEALTH",10,32);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(grey,0);
+    snprintf(b,sizeof(b),"%s  master %04X  hops %u  CSI %u",f.st.isMaster?"CONTROL":"FOLLOWER",nodeMasterId(),f.st.hops,(unsigned)f.st.csi);
+    uiSurface().drawString(b,8,70);
+    int offset=f.nl>5 ? (f.now/4000)%f.nl : 0;
+    for(int row=0;row<f.nl && row<5;row++) {
+        const auto& l=f.lv[(row+offset)%f.nl]; int y=88+row*24;
+        uiSurface().setTextColor(l.calibrated ? grey : orange,0);
+        snprintf(b,sizeof(b),"%04X %4.0fdBm %4.1f/s",l.id,l.rssi,l.rate);
+        uiSurface().drawString(b,8,y);
+        float level=test ? 1.0f+0.8f*sinf(f.now/180.f+row) : l.score;
+        int w=(int)(level*42); if(w<0)w=0; if(w>120)w=120;
+        uiSurface().drawRect(190,y,122,14,grey);
+        uiSurface().fillRect(191,y+1,w,12,level>1 ? red : green);
+    }
+    uiSurface().setTextColor(orange,0);
+    uiSurface().drawString(f.haveSt ? "Display style set by control center" : "Waiting for control-center state",8,214);
+    if(trip) { int x=8+(f.now/12)%290; uiSurface().fillCircle(x,231,4,red); }
+}
+void nodeUiDisplayTest(bool color) {
+    if(!color && !s_inited) nodeUiBegin();
+    NodeFrame f; f.now=millis(); f.st=nodeStats(); gatherLinks(f); gatherState(f);
+    if(color) {boardBeginUiFrame(false);sceneColor(f,true);}
+    else { retroTripSeqMix(f.now%25000,1); fbText(s_fb,2,110,"DISPLAY TEST",1,true); retroBlit(); }
+}
+
 void nodeUiLoop() {
-    if (!s_inited) nodeUiBegin();
-    if (!s_on) { nodeUiDark(); return; }
+    StateCache wakeState;
+    bool wake=nodeCopyState(wakeState) && millis()-wakeState.rxMs<6000 && (wakeState.s.flags&SF_DISPLAY_TEST);
+    if (!s_on && !wake) {boardCancelUiFrame(); nodeUiDark(); return; }
+    if(wake) tft.setBrightness(255);
     NodeFrame f;
     f.now = millis();
     f.st = nodeStats();
     gatherLinks(f);
     gatherState(f);
 
+    bool color=f.haveSt ? (f.ps().flags & SF_COLOR)!=0 : app::perimTheme()==app::THEME_COLOR;
+    if(!color && !f.trip && (wizardForMe(f) || f.walk)) {
+        if(!s_inited)nodeUiBegin();
+        if(wizardForMe(f))sceneWizard(f);else sceneWalk(f);
+        return;
+    }
+    if(color || !f.trip) {
+        boardBeginUiFrame(!color);retroRelease();
+        sceneColor(f,f.haveSt && (f.ps().flags&SF_DISPLAY_TEST));return;
+    }
+    if(!s_inited) nodeUiBegin();
     if (f.trip) { sceneTrip(f); return; }
     if (wizardForMe(f) && !retroBusy()) { sceneWizard(f); s_wasTrip = false; return; }
     if (f.walk && !retroBusy()) { sceneWalk(f); s_wasTrip = false; return; }

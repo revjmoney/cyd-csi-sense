@@ -11,11 +11,25 @@ Made by **[JMSCNC](https://jmscnc.com)** (Rev. J. Money / Jason M. Shaner). Copy
 
 [![Buy me a coffee](https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png)](https://buymeacoffee.com/revjmoney)
 
-> **⚠ EXPERIMENTAL, untested on hardware.** Both firmwares build cleanly, and the signal-processing code passes
-> unit tests and simulations on a PC, but nothing here has run on a real CYD yet. Expect to tune thresholds.
+> **⚠ EXPERIMENTAL.** CYD boot, display and touch have passed an initial hardware check; field detection, range, multi-node operation and external alerts still require measured tests. The signal-processing code has host tests and simulations. Expect to tune thresholds.
 > See the [first-run checklist](#first-run-test-checklist).
 
 ![architecture](docs/media/architecture.png)
+
+## First boot: S3NS3M31 感美
+
+Flash a CYD (`cyd` / `cyd-node`) or a bare ESP32 (`node`, or `helper` with fresh defaults). No local config file is required for camp use. First-boot mode is PERIMETER on channel 1 with shared starter credentials. The first unit becomes control center; a bare ESP32 can serve the same local web controls as a CYD.
+
+- On a CYD, the first-time wizard offers guided setup, Use Defaults, or Later. Reopen it under SETUP > SETUP WIZARD / PASSWORDS.
+- On a phone/laptop, join the control unit's `CYD-CSI-xxxx` Wi-Fi with password **csisense**, then open `http://192.168.4.1` (local dashboard, no internet needed). The web wizard has clickable steps and Save & Start.
+- Choose camp mesh or solo Wi-Fi, full color or animated 1-bit, and network settings. The control center's display choice is sent to all CYDs.
+- All four credentials are editable separately: router Wi-Fi password, phone-hotspot password, dashboard/AP password, and perimeter-group passphrase. Router and hotspot also have SSID fields. Save stores settings on that unit and reboots it. Reconnect after changing its AP password. Configure the same group passphrase on every unit; changes are not broadcast as plaintext credentials.
+- FIELD > TEST and the web dashboard provide TEST DISPLAYS (25 seconds, visual only) and TEST ALERTS (visuals plus configured buzzer/relay outputs). Tests are logged as TEST. Discord, email, SMS and app delivery are future integrations; none is connected by these buttons yet.
+- Auto uses an end-to-end line for two units. Larger kits keep the control unit at the center and place the other units around it. RSSI positions and dimensions remain estimates.
+
+感美 is a coined brand pairing, offered here as “sense beauty”; S3NS3M31 is the English brand mark. The project attribution remains CYD-CSI-SENSE by JMSCNC.
+
+See [the video references and hardware acceptance criteria](docs/SENSING_REFERENCE.md) for how this firmware relates to the demonstrations.
 
 ## What it does
 
@@ -165,7 +179,7 @@ group key. Synthetic radio and CSI model: not measured data.*
   joins, saved in NVS. The first node to boot becomes the **master** (lowest join time; ties broken by MAC).
   If the master disappears the remaining units elect a new one the same way; when the original comes back it
   reclaims the role. The master is the map sink and, if it is a CYD, runs the HUD and `cyd-csi.local`. A
-  follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a 1-bit always-moving node screen that cycles its number, neighbour distances
+  follower CYD (flash `cyd-node`, or a second `cyd` in PERIMETER) shows a node screen in the control center's selected color or 1-bit style, cycling its number, neighbour distances
   (est. ±) and layout bearings (relative to node 1, not sensing) with the same transitions.
   Bare nodes print those figures on serial `status`. When a tripwire trips, a stick
   figure walks in, its shin catches a taut string between two posts, the string bows and vibrates with the
@@ -173,14 +187,14 @@ group key. Synthetic radio and CSI model: not measured data.*
   pixel, glitch, wipe, iris — never a hard cut), including **TRIPPED / INTRUDER / ALERT!!!** (English),
   **ALARM!!! / ACHTUNG! / EINDRINGLING!** (German, the last wrapped to two lines), **ALERTA!!! / ¡INTRUSO!
   / ACTIVO** (Spanish), **EL WARNO**, and **DE LA ALARMO NO QUIETO!** (wrapped to two lines). The switch between the figure and the text also uses a transition. The string then snaps back
-  and the loop repeats. The same sequence plays on the master's 1-bit retro theme when a contact is flagged.
+  and the loop repeats. The same sequence plays on the master's 1-bit theme for an armed alarm or a walk-test trip.
   A display-off command still blanks the panel.
 - **Node displays:** from the **master** CYD, **SETUP > SCREENS ON/OFF** (or the dashboard, or
   `display all on|off`) broadcasts a display-on/off command over ESP-NOW, saved on each node. Per-node toggles
   are on the dashboard slot list and `display <idhex> 0|1`.
-- **Master theme:** **SETUP > THEME** or the dashboard switches the master CYD between the full-colour HUD and
-  a 1-bit retro theme (same phosphor look as the node screen, still animated). The change uses a CRT power
-  transition; the choice is saved in NVS.
+- **Kit theme:** **SETUP > THEME** or the dashboard selects full color or 1-bit for all CYDs.
+  Normal screens keep the original layout and information; monochrome uses fixed stipple for dim details.
+  The choice is saved in NVS and followers adopt the control center's selection.
 - **Battery:** set `CFG_NODE_VBAT_PIN` (an ADC pin with a divider, e.g. GPIO35 + 2×100 kΩ, `CFG_NODE_VBAT_DIVIDER
   2.0`) and each node's voltage shows on the HUD (red under 3.4 V) and dashboard.
 - **Low power:** `CFG_PERIM_LOW_POWER 1` drops the CPU to 80 MHz, beacons to 2/s and summaries to 1/s, and turns
@@ -235,10 +249,10 @@ Built for checking a kit outdoors in daylight. Step-by-step list: [`docs/FIELD_T
 - **Event log**: 96 events, web table, CSV download, 12 s grid-heatmap replay of the last trip.
 - **Outputs**: one buzzer / piezo / relay GPIO per unit (master or bare node), a chirp pattern per alert kind.
 - **Alerts**: the stick figure is joined by a cat, a raccoon and a ninja, picked at random and alternating with
-  the multilingual alert words. New 1-bit boot splash with the JMSCNC wordmark.
+  the multilingual alert words. Boot splash with **S3NS3M31 / 感美**, retaining the JMSCNC attribution.
 
-The master must be a CYD (a bare node elected master has no arm state, log or outputs; nodes then fall back to
-their local behaviour). Reflash every unit: the new frames are not understood by older firmware. Serial on the
+A bare ESP32 can also become the control center and provide the web controls, arm state, log and outputs.
+Reflash every unit: the new frames are not understood by older firmware. Serial on the
 master: `arm | disarm | quiet | walk on|off | testmode on|off | invert on|off | learn <s> | tune <a> <b> <sens>
 <thr> <clearms> | out <pin> <kind> [low] | outnode <id> <pin> <kind> | chirp <kind> | events | wiz ...`. On a bare
 node: `out <pin> <buzzer|piezo|relay> [low] | chirp <kind> | vbat <pin> <divider>`.
@@ -277,11 +291,16 @@ with `CONFIG_ESP32_WIFI_CSI_ENABLED=y`, plus LovyanGFX 1.3.0. Build sizes as of 
 | node | 14.5 % (47,572 B) | 61.8 % (809,609 B) |
 
 Static RAM on the CYD went down from 108,048 B because the 12 KB perimeter map copies moved to the heap; heap
-use went up by about the same. Free heap on a running board has not been measured yet.
+use went up by about the same. Runtime heap depends on mode, networking and the open screen;
+use serial `diagnostics` to inspect free heap and the largest allocatable block.
 
-The CYD allocates its big buffers on the heap only when needed: the HUD sprite (20 KB) while HUD is open, the
-waterfall (25 KB) while WAVE is open, the link trackers only outside PERIMETER. The 1-bit node / retro path
-uses a 160×120 work buffer, blit 2× onto the 320×240 panel.
+The [runtime controller](docs/RUNTIME_CONTROLLER.md) coordinates application workers, service time and large allocations.
+HUD and WAVE retain one shared 20,004-byte guarded buffer. WAVE stores 52×98 samples and expands them to the
+original 260×196 image, so switching tabs does not repeatedly allocate large sprites. Link trackers run outside
+PERIMETER; the zone model loads only for saved zones or when adding a zone. Graphics share a fixed four-row
+RGB transfer buffer, without an additional full-screen canvas. Monochrome preserves the original layouts
+with fixed stipple. Boot uses braided waveforms, expanding radio pulses and S3NS3M31 / 感美 branding;
+these are decorative animation, not measured RF data.
 
 PC unit tests for the DSP, perimeter code, ranging / MDS / grid geometry and the 1-bit tripwire sequence (no board needed): `test/host/run.sh`.
 It also builds the simulators (`sim_log`, `sim_perimeter`) and the tripwire frame renderer.
@@ -295,8 +314,7 @@ It also builds the simulators (`sim_log`, `sim_perimeter`) and the tripwire fram
   dangle.
 - **Across the room:** put the router, the CYD and the helper so their three lines cross the area you care about
   (couch, desk, doorway). A person on a line between two radios disturbs it most.
-- 2–6 m between boards works best. Too close and the direct path swamps everything; too far and the signal gets
-  weak.
+- Start at **2–6 m to calibrate**, then spread out and use the **link health meter** (RSSI, received-packet rate, last seen and loss) to find your maximum usable distance. Range depends on antennas, placement and the environment; measure communication reach and repeatable crossing detection separately.
 - **Calibrate empty:** the first 30 s after boot (or REBASELINE) must be an empty, still room. Fans, curtains
   in a draft and pets count as movement.
 - **Hotspot mode:** park the phone somewhere it won't be picked up. If it moves, you'll get the drift warning.
@@ -339,7 +357,7 @@ A lone CYD in ROUTER mode with no configured AP passively surveys nearby Wi-Fi a
 
 ## Using it
 
-- **Boot:** the JMSCNC splash, then HUD. It says CALIBRATING for 30 s, so leave the room.
+- **Boot:** the S3NS3M31 / 感美 splash, setup offer, then HUD. NO SIGNAL means there are no fresh CSI samples. Calibration starts after samples arrive; keep the area still for its 30 s baseline. A missing stream is not reported as an empty monitored area.
 - **HUD:** the tactical view, in every mode. Units are dots (the CYD is the amber square, the router a triangle),
   links are lines: grey when quiet, amber, orange, then red as their score climbs, with dots marching along a
   disturbed link. A red corner-bracket target pings at the **contact estimate**, with a fading trail and an arrow
@@ -381,6 +399,8 @@ A lone CYD in ROUTER mode with no configured AP passively surveys nearby Wi-Fi a
 
 ### Serial and offline analysis
 
+The USB serial console uses **921600 baud**. Select the intended unit with `pio device list` and verify its boot banner before flashing; Windows port numbers can change. The `diagnostics` command reports mode, master/node status, heap, CSI count/drops, setup state and display style without passwords. `resources` reports allocation ownership, task stack headroom and service overruns; `uitest` checks 100 HUD/WAVE buffer swaps. `displaytest` runs the visual test; `alerttest` also operates configured outputs.
+
 The CYD prints (921600 baud):
 
 ```
@@ -403,6 +423,8 @@ python tools/csi_tool.py train room.log                         # offline zone a
 ```
 
 ## Honest limits
+
+**S3NS3M31 detects crossings/motion; it does not identify or classify people, animals, or objects.** Optional trained zone labels describe locations, not identities or object types. Warning words such as INTRUDER are alert labels, not classification results.
 
 - **Zone-level, not centimetres.** Expect "couch / desk / doorway" after training, not X/Y tracking. Rearranging
   furniture, opening doors or moving a board invalidates fingerprints; record them again.
@@ -491,7 +513,7 @@ Before you start: router on a fixed channel, `include/csi_config.h` filled in, b
     EINDRINGLING! / ALERTA!!! / ¡INTRUSO! / ACTIVO / EL WARNO / DE LA ALARMO NO QUIETO! each blink in and
     out with a transition (no hard cuts). SETUP > SCREENS OFF on
     the master blanks it; SCREENS ON brings it back.
-28. [ ] THEME on the master: COLOR and RETRO 1-bit, with a CRT transition; it is still there after a reboot.
+28. [ ] THEME on the master: COLOR and RETRO 1-bit, keeping the original normal-screen layout; it is still there after a reboot.
 29. [ ] Battery: with `CFG_NODE_VBAT_PIN` set, the HUD shows each node's voltage; compare with a meter.
 30. [ ] Low power (`CFG_PERIM_LOW_POWER 1`): measure the current draw and note how long a battery lasts. Report the
     link range you get between nodes with your antennas (open field and through a wall).

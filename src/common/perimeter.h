@@ -113,7 +113,7 @@ struct __attribute__((packed)) PLayoutNode {
 };
 // Master field state flood (arm mode, walk test, alarm, chirp trigger, calibration wizard step).
 enum SFlags : uint8_t {
-    SF_WALK = 1, SF_ALARM = 2, SF_INVERT = 4, SF_TEST = 8, SF_LEARN = 16, SF_SCHED = 32
+    SF_WALK = 1, SF_ALARM = 2, SF_INVERT = 4, SF_TEST = 8, SF_LEARN = 16, SF_SCHED = 32, SF_COLOR = 64, SF_DISPLAY_TEST = 128
 };
 struct __attribute__((packed)) PState {
     PHeader h;
@@ -482,6 +482,13 @@ private:
     int ensureNode(uint16_t id, uint32_t nowMs);
     int ensureLink(uint16_t a, uint16_t b);
     void applyMetricLayout();
+    void updateLostNodes(uint32_t nowMs);
+    void updateLinkScores(uint32_t nowMs, bool learn);
+    void finishLearning(bool learn);
+    int collectContactLinks();
+    void estimateContactPosition(int nd, float& x, float& y) const;
+    void updateContact(uint32_t nowMs, int nd);
+    void updateContactTrend();
     void tickGrid(uint32_t nowMs);
     uint32_t lastActiveMs_ = 0;
     uint32_t lastGridMs_ = 0;

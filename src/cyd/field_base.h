@@ -24,6 +24,7 @@ void fieldBegin();  // loads NVS ("field", "fieldcal"), logs BOOT
 bool fieldOnMap(csi::perim::PerimMap& m, const csi::perim::MapMorph& disp, uint32_t nowMs, csi::perim::PState& out);
 void fieldOnLearnDone(int nLinks);
 void fieldQueueOut(int pin, uint8_t kind, bool activeLow, uint16_t mask);  // PC_OUT for this CYD
+void fieldDisplayTest(bool outputs = false);
 void fieldLoop();  // UI thread: applies queued output config (NVS writes off the WiFi task)
 
 enum WizStep : uint8_t { WZ_OFF = 0, WZ_STAND_A = 1, WZ_WALK = 2, WZ_AT_B = 3, WZ_DONE = 4 };
@@ -35,6 +36,7 @@ struct FieldView {
     int schedMatch;          // -1 none
     bool schedOn;            // any window used
     bool walk, test, invert;
+    bool displayTest;
     bool learning;
     uint32_t learnLeftMs;
     int learnedLinks;        // -1 = never learned this boot

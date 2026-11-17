@@ -19,7 +19,7 @@ constexpr int kZoneWin = 10;        // 1 s zone feature window
 constexpr int kZoneDims = kNumLinks * kLinkDims;
 constexpr int kFullWin = 32;        // ticks of full 26-dim history kept (>= motion/profile/zone windows)
 
-enum class Presence : uint8_t { Calibrating, Empty, Still, Moving };
+enum class Presence : uint8_t { Calibrating, Empty, Still, Moving, NoSignal };
 const char* presenceName(Presence p);
 
 // A link's empty-room reference, saved per access point so a known spot reloads fast

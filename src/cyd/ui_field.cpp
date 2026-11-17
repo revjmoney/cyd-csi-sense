@@ -23,7 +23,7 @@ using namespace csi::field;
 
 namespace ui {
 
-extern perim::PerimMap s_pm;  // ui.cpp's shared copy of the base map
+extern perim::PerimMap& s_pm;  // ui.cpp's shared copy of the base map
 
 static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
 static constexpr uint16_t BLK = 0x0000, ORANGE = rgb(255, 140, 0), DORANGE = rgb(120, 66, 0), TEXT = rgb(200, 200, 200),
@@ -45,12 +45,12 @@ static uint32_t s_lastSeenTrip = 0xffffffff;
 
 static void button(int x, int y, int w, int h, const char* label, uint16_t fg = ORANGE, bool on = false,
                    const lgfx::IFont* font = &fonts::Font2, uint16_t bg = BLK) {
-    tft.fillRoundRect(x, y, w, h, 3, on ? fg : bg);
-    tft.drawRoundRect(x, y, w, h, 3, fg);
-    tft.setTextColor(on ? bg : (fg == ORANGE ? (bg == BLK ? TEXT : BLK) : fg));
-    tft.setTextDatum(textdatum_t::middle_center);
-    tft.setFont(font);
-    tft.drawString(label, x + w / 2, y + h / 2 + 1);
+    uiSurface().fillRoundRect(x, y, w, h, 3, on ? fg : bg);
+    uiSurface().drawRoundRect(x, y, w, h, 3, fg);
+    uiSurface().setTextColor(on ? bg : (fg == ORANGE ? (bg == BLK ? TEXT : BLK) : fg));
+    uiSurface().setTextDatum(textdatum_t::middle_center);
+    uiSurface().setFont(font);
+    uiSurface().drawString(label, x + w / 2, y + h / 2 + 1);
 }
 static bool hit(int tx, int ty, int x, int y, int w, int h) { return tx >= x && tx < x + w && ty >= y && ty < y + h; }
 
@@ -58,12 +58,12 @@ static void subTabs() {
     int w = 320 / FP_COUNT;
     for (int i = 0; i < FP_COUNT; i++) {
         bool on = i == s_page;
-        tft.fillRect(i * w, kTop, w - 2, 20, on ? DORANGE : BLK);
-        tft.drawRect(i * w, kTop, w - 2, 20, on ? ORANGE : DORANGE);
-        tft.setTextColor(on ? WHITE : GREY);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.setFont(&fonts::Font2);
-        tft.drawString(kPages[i], i * w + w / 2 - 1, kTop + 11);
+        uiSurface().fillRect(i * w, kTop, w - 2, 20, on ? DORANGE : BLK);
+        uiSurface().drawRect(i * w, kTop, w - 2, 20, on ? ORANGE : DORANGE);
+        uiSurface().setTextColor(on ? (boardUiMonochrome() ? BLK : WHITE) : GREY);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().drawString(kPages[i], i * w + w / 2 - 1, kTop + 11);
     }
 }
 
@@ -86,23 +86,23 @@ static const char* numId(char* b, size_t n, uint8_t num, uint16_t id) {
 static void drawArm(const app::FieldView& v) {
     const int y0 = kTop + 24;
     char b[64];
-    tft.setFont(&fonts::Font4);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(v.walk ? ORANGE : modeColor(v.eff), BLK);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(v.walk ? ORANGE : modeColor(v.eff), BLK);
     const char* big = v.walk ? "WALK TEST" : v.learning ? "LEARNING" : armName(v.eff);
-    tft.fillRect(0, y0, 320, 26, BLK);
-    tft.drawString(big, 6, y0);
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(GREY, BLK);
+    uiSurface().fillRect(0, y0, 320, 26, BLK);
+    uiSurface().drawString(big, 6, y0);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(GREY, BLK);
     if (v.schedMatch >= 0) snprintf(b, sizeof(b), "sched window %d%s", v.schedMatch + 1, v.overrideOn ? " (override)" : "");
     else snprintf(b, sizeof(b), v.schedOn ? (v.timeValid ? "outside windows" : "sched needs a clock") : "no schedule");
-    tft.drawString(b, 190, y0 + 2);
+    uiSurface().drawString(b, 190, y0 + 2);
     if (v.timeValid) {
         char t[32];
         fmtTime(t, sizeof(t), v.epoch, v.tzMin, millis());
         snprintf(b, sizeof(b), "%s %s", t + 11, v.timeSrc);
     } else snprintf(b, sizeof(b), "clock: uptime only");
-    tft.drawString(b, 190, y0 + 13);
+    uiSurface().drawString(b, 190, y0 + 13);
 
     bool d = v.manual == ARM_DISARMED, a = v.manual == ARM_ARMED, q = v.manual == ARM_QUIET;
     button(4, y0 + 30, 100, 40, "DISARM", GREY, d, &fonts::Font2);
@@ -116,36 +116,36 @@ static void drawArm(const app::FieldView& v) {
     button(146, y0 + 76, 82, 30, v.walk ? "WALK ON" : "WALK", ORANGE, v.walk);
     button(234, y0 + 76, 82, 30, "CHIRP", GREY);
 
-    tft.fillRect(0, y0 + 112, 320, 240 - (y0 + 112), BLK);
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(GREY, BLK);
+    uiSurface().fillRect(0, y0 + 112, 320, 240 - (y0 + 112), BLK);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(GREY, BLK);
     if (v.learnedLinks >= 0) snprintf(b, sizeof(b), "learned %d links (keep the area empty while learning)", v.learnedLinks);
     else snprintf(b, sizeof(b), "LEARN: keep the area empty; sets per-link thresholds");
-    tft.drawString(b, 6, y0 + 114);
+    uiSurface().drawString(b, 6, y0 + 114);
     OutCfg oc = outConfig();
     if (oc.pin >= 0) snprintf(b, sizeof(b), "output: GPIO %d %s%s (set on web / serial)", oc.pin, outKindName(oc.kind), oc.activeLow ? " low" : "");
     else snprintf(b, sizeof(b), "output: none (web: Outputs, or serial: out <pin> <kind>)");
-    tft.drawString(b, 6, y0 + 126);
+    uiSurface().drawString(b, 6, y0 + 126);
     if (v.lastTripAgeMs != 0xffffffffu) {
         char na[8], nb[8], age[8];
         fmtAge(age, sizeof(age), v.lastTripAgeMs);
         snprintf(b, sizeof(b), "last trip %s-%s x%.1f  %s ago  events %u", numId(na, sizeof(na), v.lastNumA, v.lastA),
                  numId(nb, sizeof(nb), v.lastNumB, v.lastB), v.lastStrength, age, (unsigned)v.evTotal);
-        tft.setTextColor(v.alarm ? RED : TEXT, BLK);
-        tft.drawString(b, 6, y0 + 138);
+        uiSurface().setTextColor(v.alarm ? RED : TEXT, BLK);
+        uiSurface().drawString(b, 6, y0 + 138);
     }
     if (v.lostN) {
-        tft.setTextColor((millis() / 300) & 1 ? RED : DKRED, BLK);
+        uiSurface().setTextColor((millis() / 300) & 1 ? RED : DKRED, BLK);
         snprintf(b, sizeof(b), "NODE LOST: %d unit(s) silent - see HEALTH", v.lostN);
-        tft.drawString(b, 6, y0 + 150);
+        uiSurface().drawString(b, 6, y0 + 150);
     }
     if (v.alarm) {
         bool bl = (millis() / 300) & 1;
-        tft.fillRect(0, 226, 320, 14, bl ? RED : DKRED);
-        tft.setTextColor(WHITE);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.drawString("ALARM: INTRUDER (tap DISARM to silence)", 160, 233);
+        uiSurface().fillRect(0, 226, 320, 14, bl ? RED : DKRED);
+        uiSurface().setTextColor(boardUiMonochrome() ? BLK : WHITE);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().drawString("ALARM: INTRUDER (tap DISARM to silence)", 160, 233);
     }
 }
 
@@ -171,11 +171,11 @@ static void drawHealth(const app::FieldView& v) {
     uint32_t now = millis();
     char b[64];
     int y = kTop + 24;
-    tft.fillRect(0, y, 320, 240 - y, BLK);
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(ORANGE, BLK);
-    tft.drawString("node  id    supply  rssi  seen  uptime    status", 4, y);
+    uiSurface().fillRect(0, y, 320, 240 - y, BLK);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(ORANGE, BLK);
+    uiSurface().drawString("node  id    supply  rssi  seen  uptime    status", 4, y);
     y += 12;
     int row = 0;
     for (auto& n : s_pm.nodes) {
@@ -201,13 +201,13 @@ static void drawHealth(const app::FieldView& v) {
         else snprintf(st, sizeof(st), self ? "master" : "ok");
         snprintf(b, sizeof(b), "%-5s %04X  %-6s  %-4s  %-4s  %-8s  %s", n.nodeNum ? (String("n") + n.nodeNum).c_str() : "--",
                  n.id, sup, rs, seen, up, st);
-        tft.setTextColor(col, BLK);
-        tft.drawString(b, 4, y + row * 12);
+        uiSurface().setTextColor(col, BLK);
+        uiSurface().drawString(b, 4, y + row * 12);
         row++;
     }
-    tft.setTextColor(DIM, BLK);
+    uiSurface().setTextColor(DIM, BLK);
     snprintf(b, sizeof(b), "NODE LOST after %us silent. supply n/a = no divider wired.", (unsigned)(perim::kLostMs / 1000));
-    tft.drawString(b, 4, 228);
+    uiSurface().drawString(b, 4, 228);
 }
 
 // ---------------- LOG ----------------
@@ -216,12 +216,12 @@ static void drawLog(const app::FieldView& v) {
     int n = app::fieldEvents(ev, 14);
     char b[64], t[32];
     int y = kTop + 24;
-    tft.fillRect(0, y, 320, 240 - y, BLK);
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(ORANGE, BLK);
+    uiSurface().fillRect(0, y, 320, 240 - y, BLK);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(ORANGE, BLK);
     snprintf(b, sizeof(b), "events %u (newest first)  CSV + replay on the web", (unsigned)v.evTotal);
-    tft.drawString(b, 4, y);
+    uiSurface().drawString(b, 4, y);
     for (int i = 0; i < n; i++) {
         const Event& e = ev[i];
         if (e.epoch) {
@@ -235,37 +235,37 @@ static void drawLog(const app::FieldView& v) {
         else if (e.type == EV_LOST || e.type == EV_BACK)
             snprintf(b, sizeof(b), "%-8.8s %-9s %s", t, evName(e.type), numId(na, sizeof(na), e.numA, e.a));
         else snprintf(b, sizeof(b), "%-8.8s %-9s", t, evName(e.type));
-        tft.setTextColor(e.type == EV_TRIP ? RED : e.type == EV_LOST ? ORANGE : TEXT, BLK);
-        tft.drawString(b, 4, y + 12 + i * 12);
+        uiSurface().setTextColor(e.type == EV_TRIP ? RED : e.type == EV_LOST ? ORANGE : TEXT, BLK);
+        uiSurface().drawString(b, 4, y + 12 + i * 12);
     }
-    if (!n) { tft.setTextColor(DIM, BLK); tft.drawString("no events yet", 4, y + 12); }
+    if (!n) { uiSurface().setTextColor(DIM, BLK); uiSurface().drawString("no events yet", 4, y + 12); }
 }
 
 // ---------------- CAL wizard ----------------
 static void drawCal(const app::FieldView& v) {
     int y = kTop + 24;
     char b[72];
-    tft.fillRect(0, y, 320, 240 - y, BLK);
-    tft.setTextDatum(textdatum_t::top_left);
+    uiSurface().fillRect(0, y, 320, 240 - y, BLK);
+    uiSurface().setTextDatum(textdatum_t::top_left);
     if (v.wiz == app::WZ_OFF || v.wiz == app::WZ_DONE) {
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(ORANGE, BLK);
-        tft.drawString(v.wiz == app::WZ_DONE ? "CALIBRATION WIZARD: all pairs done" : "CALIBRATION WIZARD", 6, y);
-        tft.setFont(&fonts::Font0);
-        tft.setTextColor(TEXT, BLK);
-        tft.drawString("Per pair: stand at node A, walk the line to B (checks", 6, y + 20);
-        tft.drawString("the tripwire), step aside, enter the tape distance, CAL.", 6, y + 31);
-        tft.drawString("CAL saves a tape override for the pair + one RSSI sample.", 6, y + 42);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(ORANGE, BLK);
+        uiSurface().drawString(v.wiz == app::WZ_DONE ? "CALIBRATION WIZARD: all pairs done" : "CALIBRATION WIZARD", 6, y);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().setTextColor(TEXT, BLK);
+        uiSurface().drawString("Per pair: stand at node A, walk the line to B (checks", 6, y + 20);
+        uiSurface().drawString("the tripwire), step aside, enter the tape distance, CAL.", 6, y + 31);
+        uiSurface().drawString("CAL saves a tape override for the pair + one RSSI sample.", 6, y + 42);
         if (v.fitValid)
             snprintf(b, sizeof(b), "fit: %.1f dBm @1m  n %.2f  rms %.1f dB  (%d samples, est.)", v.fitRssi0, v.fitN, v.fitRms, v.calSamples);
         else snprintf(b, sizeof(b), "no CAL samples yet: ranges are uncal. est. +/-");
-        tft.setTextColor(GREY, BLK);
-        tft.drawString(b, 6, y + 58);
+        uiSurface().setTextColor(GREY, BLK);
+        uiSurface().drawString(b, 6, y + 58);
         button(6, y + 76, 150, 34, "START WIZARD", ORANGE);
         button(164, y + 76, 150, 34, "CLEAR SAMPLES", GREY);
-        tft.setTextColor(DIM, BLK);
-        tft.setFont(&fonts::Font0);
-        tft.drawString("Tape overrides per pair are also editable on the web.", 6, y + 120);
+        uiSurface().setTextColor(DIM, BLK);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().drawString("Tape overrides per pair are also editable on the web.", 6, y + 120);
         return;
     }
     if (s_distPair != v.wizIdx) {
@@ -275,50 +275,50 @@ static void drawCal(const app::FieldView& v) {
     char na[8], nb[8];
     numId(na, sizeof(na), v.wizNumA, v.wizA);
     numId(nb, sizeof(nb), v.wizNumB, v.wizB);
-    tft.setFont(&fonts::Font4);
-    tft.setTextColor(WHITE, BLK);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextColor(WHITE, BLK);
     snprintf(b, sizeof(b), "%s <-> %s", na, nb);
-    tft.drawString(b, 6, y);
-    tft.setFont(&fonts::Font2);
-    tft.setTextColor(GREY, BLK);
+    uiSurface().drawString(b, 6, y);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(GREY, BLK);
     if (v.wizDropped) snprintf(b, sizeof(b), "pair %d/%d +%d skipped", v.wizIdx + 1, v.wizN, v.wizDropped);
     else snprintf(b, sizeof(b), "pair %d/%d", v.wizIdx + 1, v.wizN);
-    tft.setTextDatum(textdatum_t::top_right);
-    tft.drawString(b, 314, y + 4);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(ORANGE, BLK);
+    uiSurface().setTextDatum(textdatum_t::top_right);
+    uiSurface().drawString(b, 314, y + 4);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(ORANGE, BLK);
     const char* step = v.wiz == app::WZ_STAND_A ? "1 STAND AT A" : v.wiz == app::WZ_WALK ? "2 WALK TO B" : "3 AT B: CAL";
-    tft.drawString(step, 6, y + 28);
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(TEXT, BLK);
+    uiSurface().drawString(step, 6, y + 28);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(TEXT, BLK);
     if (v.wiz == app::WZ_STAND_A) snprintf(b, sizeof(b), "Stand next to %s (its screen says STAND HERE). NEXT.", na);
     else if (v.wiz == app::WZ_WALK) snprintf(b, sizeof(b), "Walk the straight line to %s. NEXT when there.", nb);
     else snprintf(b, sizeof(b), "Step 1 m aside, tape %s-%s, set it, tap CAL.", na, nb);
-    tft.drawString(b, 6, y + 46);
+    uiSurface().drawString(b, 6, y + 46);
     if (v.wiz == app::WZ_WALK)
         snprintf(b, sizeof(b), "link peak x%.2f  %s", v.wizPeak, v.wizTripped ? "TRIPPED - tripwire ok" : "not tripped yet");
     else if (v.wiz == app::WZ_AT_B)
         snprintf(b, sizeof(b), "RSSI %.1f dBm (%d samples, need 3)", v.wizRssi, v.wizSamples);
     else snprintf(b, sizeof(b), "%s", v.wizMsg);
-    tft.setTextColor(v.wiz == app::WZ_WALK && v.wizTripped ? ORANGE : GREY, BLK);
-    tft.drawString(b, 6, y + 58);
+    uiSurface().setTextColor(v.wiz == app::WZ_WALK && v.wizTripped ? ORANGE : GREY, BLK);
+    uiSurface().drawString(b, 6, y + 58);
     // distance editor
     perim::Units u = app::perimUnits();
     snprintf(b, sizeof(b), "%.1f %s", perim::toDispLen(s_dist, u), perim::unitLenSuffix(u));
     button(6, y + 72, 40, 30, "-1");
     button(50, y + 72, 40, 30, "-.1");
-    tft.fillRect(94, y + 72, 130, 30, BLK);
-    tft.setFont(&fonts::Font4);
-    tft.setTextColor(WHITE, BLK);
-    tft.setTextDatum(textdatum_t::middle_center);
-    tft.drawString(b, 159, y + 88);
+    uiSurface().fillRect(94, y + 72, 130, 30, BLK);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextColor(WHITE, BLK);
+    uiSurface().setTextDatum(textdatum_t::middle_center);
+    uiSurface().drawString(b, 159, y + 88);
     button(228, y + 72, 40, 30, "+.1");
     button(272, y + 72, 40, 30, "+1");
-    tft.setFont(&fonts::Font0);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(DIM, BLK);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(DIM, BLK);
     snprintf(b, sizeof(b), "start value: %s", v.wizSuggestTape ? "tape" : v.wizSuggestM > 0 ? "RSSI est. +/-" : "default");
-    tft.drawString(b, 6, y + 106);
+    uiSurface().drawString(b, 6, y + 106);
     button(6, y + 120, 70, 32, "BACK", GREY);
     button(82, y + 120, 70, 32, "SKIP", GREY);
     if (v.wiz == app::WZ_AT_B) button(158, y + 120, 82, 32, "CAL", RED);
@@ -354,21 +354,22 @@ static bool touchCal(int x, int y, const app::FieldView& v) {
 // ---------------- TEST (entry page) ----------------
 static void drawTestEntry(const app::FieldView& v) {
     int y = kTop + 24;
-    tft.fillRect(0, y, 320, 240 - y, BLK);
-    tft.setFont(&fonts::Font2);
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setTextColor(ORANGE, BLK);
-    tft.drawString("DAYLIGHT TEST MODE", 6, y);
-    tft.setFont(&fonts::Font0);
-    tft.setTextColor(TEXT, BLK);
-    tft.drawString("Full screen, backlight 100%, big readouts, a bar per", 6, y + 20);
-    tft.drawString("link, flash + chirp on every trip in WALK (no alarm).", 6, y + 31);
-    tft.drawString("INVERT = black on white for direct sun (all CYD nodes).", 6, y + 42);
+    uiSurface().fillRect(0, y, 320, 240 - y, BLK);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setTextColor(ORANGE, BLK);
+    uiSurface().drawString("DAYLIGHT TEST MODE", 6, y);
+    uiSurface().setFont(&fonts::Font0);
+    uiSurface().setTextColor(TEXT, BLK);
+    uiSurface().drawString("Full screen, backlight 100%, big readouts, a bar per", 6, y + 20);
+    uiSurface().drawString("link, flash + chirp on every trip in WALK (no alarm).", 6, y + 31);
+    uiSurface().drawString("INVERT = black on white for direct sun (all CYD nodes).", 6, y + 42);
     button(6, y + 60, 148, 40, "START TEST", ORANGE);
     button(164, y + 60, 148, 40, v.invert ? "INVERT ON" : "INVERT OFF", GREY, v.invert);
     button(6, y + 108, 148, 34, v.walk ? "WALK ON" : "WALK OFF", ORANGE, v.walk);
-    tft.setTextColor(DIM, BLK);
-    tft.drawString("Tap the top bar in test mode to exit.", 6, y + 150);
+    uiSurface().setTextColor(DIM, BLK);
+    button(164,y+108,148,34,"TEST DISPLAYS",ORANGE);
+    button(6,y+148,148,24,"TEST ALERTS",RED);
 }
 static bool touchTestEntry(int x, int y, const app::FieldView& v) {
     int y0 = kTop + 24;
@@ -378,6 +379,8 @@ static bool touchTestEntry(int x, int y, const app::FieldView& v) {
         tft.setBrightness(255);
     } else if (hit(x, y, 164, y0 + 60, 148, 40)) app::fieldInvert(!v.invert);
     else if (hit(x, y, 6, y0 + 108, 148, 34)) app::fieldWalk(!v.walk);
+    else if (hit(x,y,164,y0+108,148,34)) app::fieldDisplayTest(false);
+    else if (hit(x,y,6,y0+148,148,24)) app::fieldDisplayTest(true);
     else return false;
     return true;
 }
@@ -394,7 +397,7 @@ void fieldUiFullscreenLoop(bool tapped, int tx, int ty) {
     uint16_t bg = s_inv ? WHITE : BLK, fg = s_inv ? BLK : WHITE, acc = s_inv ? rgb(170, 70, 0) : ORANGE,
              dim = s_inv ? rgb(90, 90, 90) : GREY, alarm = s_inv ? rgb(200, 0, 0) : RED;
     if (tapped) {
-        if (ty < 44) { s_full = false; app::fieldTest(false); tft.fillScreen(BLK); return; }
+        if (ty < 44) { s_full = false; app::fieldTest(false); uiSurface().fillScreen(BLK); return; }
         if (hit(tx, ty, 4, 206, 100, 32)) app::fieldWalk(!v.walk);
         else if (hit(tx, ty, 110, 206, 100, 32)) app::fieldInvert(!v.invert);
         else if (hit(tx, ty, 216, 206, 100, 32)) app::fieldChirp(AK_TEST);
@@ -411,30 +414,30 @@ void fieldUiFullscreenLoop(bool tapped, int tx, int ty) {
     lastDraw = now;
     tft.setBrightness(255);  // daylight: max backlight while in test mode
     if (flash) { bg = v.walk ? acc : alarm; fg = s_inv ? BLK : WHITE; }
-    tft.fillScreen(bg);
+    uiSurface().fillScreen(bg);
     char b[64];
     // top bar: mode, big
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setFont(&fonts::Font4);
-    tft.setTextSize(1);
-    tft.setTextColor(v.alarm ? alarm : fg, bg);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setFont(&fonts::Font4);
+    uiSurface().setTextSize(1);
+    uiSurface().setTextColor(v.alarm ? alarm : fg, bg);
     const char* big = v.alarm ? "INTRUDER" : v.walk ? "WALK TEST" : v.learning ? "LEARNING" : armName(v.eff);
-    tft.drawString(big, 6, 4);
-    tft.setFont(&fonts::Font2);
-    tft.setTextColor(dim, bg);
-    tft.setTextDatum(textdatum_t::top_right);
-    tft.drawString("tap here to exit", 314, 2);
+    uiSurface().drawString(big, 6, 4);
+    uiSurface().setFont(&fonts::Font2);
+    uiSurface().setTextColor(dim, bg);
+    uiSurface().setTextDatum(textdatum_t::top_right);
+    uiSurface().drawString("tap here to exit", 314, 2);
     snprintf(b, sizeof(b), "%s", v.lostN ? "" : "all nodes heard");
     if (v.lostN) {
-        tft.setTextColor(alarm, bg);
+        uiSurface().setTextColor(alarm, bg);
         snprintf(b, sizeof(b), "NODE LOST x%d", v.lostN);
     }
-    tft.drawString(b, 314, 20);
-    tft.drawFastHLine(0, 42, 320, acc);
+    uiSurface().drawString(b, 314, 20);
+    uiSurface().drawFastHLine(0, 42, 320, acc);
     // per-link bars (tuned score; 1.0 = trip line)
     if (app::perimActive()) app::perimCopy(s_pm);
     int row = 0;
-    tft.setTextDatum(textdatum_t::middle_left);
+    uiSurface().setTextDatum(textdatum_t::middle_left);
     for (auto& l : s_pm.links) {
         if (!l.used || row >= 6) continue;  // 6 rows: the LAST line sits at y 186
         int ia = s_pm.findNode(l.a), ib = s_pm.findNode(l.b);
@@ -443,41 +446,41 @@ void fieldUiFullscreenLoop(bool tapped, int tx, int ty) {
         numId(nb, sizeof(nb), ib >= 0 ? s_pm.nodes[ib].nodeNum : 0, l.b);
         int y = 48 + row * 22;
         snprintf(b, sizeof(b), "%s-%s", na, nb);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(fg, bg);
-        tft.drawString(b, 4, y + 9);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(fg, bg);
+        uiSurface().drawString(b, 4, y + 9);
         const int bx = 70, bw = 196;
         float e = l.eff;
         int w = (int)(e / 3.f * bw);
         if (w > bw) w = bw;
-        tft.drawRect(bx, y + 1, bw, 17, dim);
-        tft.fillRect(bx + 1, y + 2, w > 1 ? w - 1 : 0, 15, l.trip ? alarm : acc);
+        uiSurface().drawRect(bx, y + 1, bw, 17, dim);
+        uiSurface().fillRect(bx + 1, y + 2, w > 1 ? w - 1 : 0, 15, l.trip ? alarm : acc);
         int tx1 = bx + bw / 3;  // the 1.0 trip line
-        tft.drawFastVLine(tx1, y - 1, 21, fg);
+        uiSurface().drawFastVLine(tx1, y - 1, 21, fg);
         snprintf(b, sizeof(b), "x%.1f", e);
-        tft.setTextColor(l.trip ? alarm : fg, bg);
-        tft.drawString(b, 272, y + 9);
+        uiSurface().setTextColor(l.trip ? alarm : fg, bg);
+        uiSurface().drawString(b, 272, y + 9);
         row++;
     }
     if (!row) {
-        tft.setFont(&fonts::Font4);
-        tft.setTextColor(dim, bg);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.drawString("waiting for links", 160, 110);
+        uiSurface().setFont(&fonts::Font4);
+        uiSurface().setTextColor(dim, bg);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().drawString("waiting for links", 160, 110);
     }
     // last trip, big
-    tft.setTextDatum(textdatum_t::top_left);
-    tft.setFont(&fonts::Font2);
+    uiSurface().setTextDatum(textdatum_t::top_left);
+    uiSurface().setFont(&fonts::Font2);
     if (v.lastTripAgeMs != 0xffffffffu) {
         char na[8], nb[8], age[8];
         fmtAge(age, sizeof(age), v.lastTripAgeMs);
         snprintf(b, sizeof(b), "LAST %s-%s x%.1f  %s ago", numId(na, sizeof(na), v.lastNumA, v.lastA),
                  numId(nb, sizeof(nb), v.lastNumB, v.lastB), v.lastStrength, age);
-        tft.setTextColor(fg, bg);
-        tft.drawString(b, 4, 186);
+        uiSurface().setTextColor(fg, bg);
+        uiSurface().drawString(b, 4, 186);
     } else {
-        tft.setTextColor(dim, bg);
-        tft.drawString("no trips yet", 4, 186);
+        uiSurface().setTextColor(dim, bg);
+        uiSurface().drawString("no trips yet", 4, 186);
     }
     button(4, 206, 100, 32, v.walk ? "WALK ON" : "WALK", acc, v.walk, &fonts::Font2, bg);
     button(110, 206, 100, 32, v.invert ? "INV ON" : "INVERT", dim, v.invert, &fonts::Font2, bg);
@@ -492,19 +495,19 @@ void fieldUiDraw(bool full) {
     last = now;
     if (!app::perimActive()) {
         if (!full) return;
-        tft.fillRect(0, kTop, 320, 240 - kTop, BLK);
-        tft.setFont(&fonts::Font2);
-        tft.setTextColor(ORANGE, BLK);
-        tft.setTextDatum(textdatum_t::middle_center);
-        tft.drawString("FIELD tools need PERIMETER mode", 160, 120);
-        tft.setFont(&fonts::Font0);
-        tft.setTextColor(GREY, BLK);
-        tft.drawString("SETUP > MODE > PERIMETER > APPLY", 160, 140);
+        uiSurface().fillRect(0, kTop, 320, 240 - kTop, BLK);
+        uiSurface().setFont(&fonts::Font2);
+        uiSurface().setTextColor(ORANGE, BLK);
+        uiSurface().setTextDatum(textdatum_t::middle_center);
+        uiSurface().drawString("FIELD tools need PERIMETER mode", 160, 120);
+        uiSurface().setFont(&fonts::Font0);
+        uiSurface().setTextColor(GREY, BLK);
+        uiSurface().drawString("SETUP > MODE > PERIMETER > APPLY", 160, 140);
         return;
     }
     app::FieldView v;
     app::fieldView(v);
-    if (full) { tft.fillRect(0, kTop, 320, 240 - kTop, BLK); subTabs(); }
+    if (full) { uiSurface().fillRect(0, kTop, 320, 240 - kTop, BLK); subTabs(); }
     switch (s_page) {
         case FP_ARM: drawArm(v); break;
         case FP_TEST: if (full) drawTestEntry(v); break;

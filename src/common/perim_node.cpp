@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "perim_node.h"
 
+#include <Arduino.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
@@ -101,200 +103,193 @@ static int csiFilter(const uint8_t* mac) {
     return s;
 }
 
-static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
-    if (len < 2 || data[0] != (kMagicP & 0xff) || data[1] != (kMagicP >> 8)) {
-        if (s_other) s_other(mac, data, len);
-        return;
-    }
-    uint8_t type = openFrame(data, len, s_key);
-    if (!type) { s_rejected++; return; }
-    uint32_t now = millis();
-    if (type == PT_BEACON) {
-        PBeacon b;
-        memcpy(&b, data, sizeof(b));
-        if (b.h.src == s_id) return;
-        bool nw = false;
-        portENTER_CRITICAL(&s_mux);
-        int slot = s_nt.find(mac);
-        float rssi = slot >= 0 ? s_nt.n[slot].rssi : -70;
-        slot = s_nt.upsert(mac, b, rssi, now, &nw);
-        if (slot >= 0 && nw) s_resetMask |= 1u << slot;
+// Validated frame handlers run on the WiFi task; keep locking and relay order local.
+static void receiveBeacon(const uint8_t* mac, const uint8_t* data, uint32_t now) {
+    PBeacon b;
+    memcpy(&b, data, sizeof(b));
+    if (b.h.src == s_id) return;
+    bool nw = false;
+    portENTER_CRITICAL(&s_mux);
+    int slot = s_nt.find(mac);
+    float rssi = slot >= 0 ? s_nt.n[slot].rssi : -70;
+    slot = s_nt.upsert(mac, b, rssi, now, &nw);
+    if (slot >= 0 && nw) s_resetMask |= 1u << slot;
+    Announce an = {};
+    an.used = true;
+    an.id = b.h.src;
+    memcpy(an.mac, mac, 6);
+    an.nodeNum = b.nodeNum;
+    an.joinSeq = b.joinSeq;
+    an.flags = b.flags;
+    s_el.hear(an, now);
+    portEXIT_CRITICAL(&s_mux);
+    if (s_onBeacon) s_onBeacon(b, now);
+}
+
+static void receiveAnnounce(const uint8_t* data, uint32_t now) {
+    PAnnounce a;
+    memcpy(&a, data, sizeof(a));
+    if (a.h.src == s_id) return;
+    portENTER_CRITICAL(&s_mux);
+    bool dup = s_ddElect.seen(a.h.src, a.seq);
+    if (!dup) {
         Announce an = {};
         an.used = true;
-        an.id = b.h.src;
-        memcpy(an.mac, mac, 6);
-        an.nodeNum = b.nodeNum;
-        an.joinSeq = b.joinSeq;
-        an.flags = b.flags;
+        an.id = a.h.src;
+        memcpy(an.mac, a.mac, 6);
+        an.nodeNum = a.nodeNum;
+        an.joinSeq = a.joinSeq;
+        an.flags = a.flags;
         s_el.hear(an, now);
-        portEXIT_CRITICAL(&s_mux);
-        if (s_onBeacon) s_onBeacon(b, now);
-        return;
     }
-    if (type == PT_ANNOUNCE) {
-        PAnnounce a;
-        memcpy(&a, data, sizeof(a));
-        if (a.h.src == s_id) return;
+    portEXIT_CRITICAL(&s_mux);
+    if (!dup && a.ttl > 1) {
+        Frame f;
+        a.ttl--;
+        sealFrame((uint8_t*)&a, sizeof(a), s_key);
+        f.len = sizeof(a);
+        memcpy(f.buf, &a, sizeof(a));
+        xQueueSend(s_relayQ, &f, 0);
+    }
+}
+
+static void receiveControl(const uint8_t* data) {
+    PCtrl c;
+    memcpy(&c, data, sizeof(c));
+    if (c.h.src == s_id) return;
+    portENTER_CRITICAL(&s_mux);
+    bool dup = s_ddCtrl.seen(c.h.src, c.seq);
+    portEXIT_CRITICAL(&s_mux);
+    if (dup) return;
+    if (c.ttl > 1) {
+        Frame f;
+        PCtrl relay = c;
+        relay.ttl--;
+        sealFrame((uint8_t*)&relay, sizeof(relay), s_key);
+        f.len = sizeof(relay);
+        memcpy(f.buf, &relay, sizeof(relay));
+        xQueueSend(s_relayQ, &f, 0);
+    }
+    if (c.cmd == PC_ASSIGN && c.target == s_id) {
         portENTER_CRITICAL(&s_mux);
-        bool dup = s_ddElect.seen(a.h.src, a.seq);
-        if (!dup) {
-            Announce an = {};
-            an.used = true;
-            an.id = a.h.src;
-            memcpy(an.mac, a.mac, 6);
-            an.nodeNum = a.nodeNum;
-            an.joinSeq = a.joinSeq;
-            an.flags = a.flags;
-            s_el.hear(an, now);
-        }
+        s_el.applyAssign(c.nodeNum, c.joinSeq);
         portEXIT_CRITICAL(&s_mux);
-        if (!dup && a.ttl > 1) {
-            Frame f;
-            a.ttl--;
-            sealFrame((uint8_t*)&a, sizeof(a), s_key);
-            f.len = sizeof(a);
-            memcpy(f.buf, &a, sizeof(a));
-            xQueueSend(s_relayQ, &f, 0);
-        }
-        return;
-    }
-    if (type == PT_CTRL) {
-        PCtrl c;
-        memcpy(&c, data, sizeof(c));
-        if (c.h.src == s_id) return;
+        if (s_onIdent) s_onIdent(c.nodeNum, c.joinSeq);
+    } else if (c.cmd == PC_JOIN && C.isBase) {
+        uint32_t js = 0;
+        uint8_t num;
         portENTER_CRITICAL(&s_mux);
-        bool dup = s_ddCtrl.seen(c.h.src, c.seq);
+        num = s_el.assignNext(c.h.src, nullptr, &js);
         portEXIT_CRITICAL(&s_mux);
-        if (dup) return;
-        if (c.ttl > 1) {
-            Frame f;
-            PCtrl relay = c;
-            relay.ttl--;
-            sealFrame((uint8_t*)&relay, sizeof(relay), s_key);
-            f.len = sizeof(relay);
-            memcpy(f.buf, &relay, sizeof(relay));
-            xQueueSend(s_relayQ, &f, 0);
-        }
-        if (c.cmd == PC_ASSIGN && c.target == s_id) {
-            portENTER_CRITICAL(&s_mux);
-            s_el.applyAssign(c.nodeNum, c.joinSeq);
-            portEXIT_CRITICAL(&s_mux);
-            if (s_onIdent) s_onIdent(c.nodeNum, c.joinSeq);
-        } else if (c.cmd == PC_JOIN && C.isBase) {
-            uint32_t js = 0;
-            uint8_t num;
-            portENTER_CRITICAL(&s_mux);
-            num = s_el.assignNext(c.h.src, nullptr, &js);
-            portEXIT_CRITICAL(&s_mux);
-            sendCtrl(PC_ASSIGN, c.h.src, num, js, 0xff);
-        } else if (c.cmd == PC_OUT && c.target == s_id) {
-            if (s_onOut) s_onOut(c.nodeNum == 0xff ? -1 : (int)c.nodeNum, (uint8_t)(c.disp & 0x0f), (c.disp >> 4) & 1,
-                                 (uint16_t)(c.joinSeq & 0xffff));
-        } else if (c.cmd == PC_DISP && (c.target == 0 || c.target == s_id)) {
-            bool on = c.disp != 0;
-            s_dispOn = on;
-            if (s_onDisp) s_onDisp(on);
-        }
-        return;
+        sendCtrl(PC_ASSIGN, c.h.src, num, js, 0xff);
+    } else if (c.cmd == PC_OUT && c.target == s_id) {
+        if (s_onOut) s_onOut(c.nodeNum == 0xff ? -1 : (int)c.nodeNum, (uint8_t)(c.disp & 0x0f), (c.disp >> 4) & 1,
+                             (uint16_t)(c.joinSeq & 0xffff));
+    } else if (c.cmd == PC_DISP && (c.target == 0 || c.target == s_id)) {
+        bool on = c.disp != 0;
+        s_dispOn = on;
+        if (s_onDisp) s_onDisp(on);
     }
-    if (type == PT_LAYOUT) {
-        PLayoutHead lh;
-        memcpy(&lh, data, sizeof(lh));
-        if (lh.h.src == s_id) return;
-        bool seen = (s_layoutSrc == lh.h.src && s_layout.seq == lh.seq && s_layout.valid);
-        if (!seen) {
-            LayoutCache c;
-            c.valid = true;
-            c.seq = lh.seq;
-            c.originId = lh.originId;
-            c.bearingDeg = lh.bearingx10 / 10.f;
-            c.range.rssi0 = lh.rssi0x10 / 10.f;
-            c.range.pathN = lh.pathNx10 / 10.f;
-            c.range.d0M = lh.d0cm / 100.f;
-            c.range.calibrated = lh.cal != 0;
-            c.units = lh.units ? UNIT_FT : UNIT_M;
-            c.n = lh.n < kMaxNodes ? lh.n : kMaxNodes;
-            const PLayoutNode* rows = (const PLayoutNode*)(data + sizeof(lh));
-            for (int i = 0; i < c.n; i++)
-                c.nodes[i] = {rows[i].id, rows[i].xcm, rows[i].ycm, rows[i].nodeNum};
-            portENTER_CRITICAL(&s_mux);
-            s_layout = c;
-            s_layoutSrc = lh.h.src;
-            uint8_t myHops = s_nt.hopsToBase(C.isBase);
-            portEXIT_CRITICAL(&s_mux);
-            if (!C.isBase && lh.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, lh.ttl)) {
-                Frame f;
-                f.len = (uint16_t)len;
-                memcpy(f.buf, data, len);
-                PLayoutHead* ph = (PLayoutHead*)f.buf;
-                ph->ttl--;
-                ph->h.src = s_id;
-                sealFrame(f.buf, f.len, s_key);
-                xQueueSend(s_relayQ, &f, 0);
-            }
-        }
-        return;
-    }
-    if (type == PT_STATE) {
-        PState st;
-        memcpy(&st, data, sizeof(st));
-        if (st.h.src == s_id) return;
+}
+
+static void receiveLayout(const uint8_t* data, int len) {
+    PLayoutHead lh;
+    memcpy(&lh, data, sizeof(lh));
+    if (lh.h.src == s_id) return;
+    bool seen = (s_layoutSrc == lh.h.src && s_layout.seq == lh.seq && s_layout.valid);
+    if (!seen) {
+        LayoutCache c;
+        c.valid = true;
+        c.seq = lh.seq;
+        c.originId = lh.originId;
+        c.bearingDeg = lh.bearingx10 / 10.f;
+        c.range.rssi0 = lh.rssi0x10 / 10.f;
+        c.range.pathN = lh.pathNx10 / 10.f;
+        c.range.d0M = lh.d0cm / 100.f;
+        c.range.calibrated = lh.cal != 0;
+        c.units = lh.units ? UNIT_FT : UNIT_M;
+        c.n = lh.n < kMaxNodes ? lh.n : kMaxNodes;
+        const PLayoutNode* rows = (const PLayoutNode*)(data + sizeof(lh));
+        for (int i = 0; i < c.n; i++)
+            c.nodes[i] = {rows[i].id, rows[i].xcm, rows[i].ycm, rows[i].nodeNum};
         portENTER_CRITICAL(&s_mux);
-        bool seen = s_state.valid && s_state.s.seq == st.seq && now - s_state.rxMs < 3000;
-        bool first = !s_state.valid;
-        bool fire = false;
-        if (!seen) {
-            s_state.valid = true;
-            s_state.rxMs = now;
-            s_state.s = st;
-            if (first) {
-                s_lastAlertSeq = st.alertSeq;
-                fire = (st.flags & SF_ALARM) && st.alertKind == 1;  // join mid-alarm: still sound it
-            } else if (st.alertSeq != s_lastAlertSeq) {
-                s_lastAlertSeq = st.alertSeq;
-                fire = st.alertKind != 0;
-            }
-        }
+        s_layout = c;
+        s_layoutSrc = lh.h.src;
         uint8_t myHops = s_nt.hopsToBase(C.isBase);
         portEXIT_CRITICAL(&s_mux);
-        if (seen) return;
-        if (fire && s_onAlert) s_onAlert(st.alertKind, st);
-        if (!C.isBase && st.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, st.ttl)) {
+        if (!C.isBase && lh.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, lh.ttl)) {
             Frame f;
             f.len = (uint16_t)len;
             memcpy(f.buf, data, len);
-            PState* ps = (PState*)f.buf;
-            ps->ttl--;
-            ps->h.src = s_id;
+            PLayoutHead* ph = (PLayoutHead*)f.buf;
+            ph->ttl--;
+            ph->h.src = s_id;
             sealFrame(f.buf, f.len, s_key);
             xQueueSend(s_relayQ, &f, 0);
         }
-        return;
     }
-    if (type == PT_HEALTH) {
-        PHealth hh;
-        memcpy(&hh, data, sizeof(hh));
-        if (hh.orig == s_id) return;
-        portENTER_CRITICAL(&s_mux);
-        bool dup = s_ddH.seen(hh.orig, hh.seq);
-        uint8_t myHops = s_nt.hopsToBase(C.isBase);
-        portEXIT_CRITICAL(&s_mux);
-        if (dup) return;
+}
+
+static void receiveState(const uint8_t* data, int len, uint32_t now) {
+    PState st;
+    memcpy(&st, data, sizeof(st));
+    if (st.h.src == s_id) return;
+    portENTER_CRITICAL(&s_mux);
+    bool seen = s_state.valid && s_state.s.seq == st.seq && now - s_state.rxMs < 3000;
+    bool first = !s_state.valid;
+    bool fire = false;
+    if (!seen) {
+        s_state.valid = true;
+        s_state.rxMs = now;
+        s_state.s = st;
+        if (first) {
+            s_lastAlertSeq = st.alertSeq;
+            fire = (st.flags & SF_ALARM) && st.alertKind == 1;  // join mid-alarm: still sound it
+        } else if (st.alertSeq != s_lastAlertSeq) {
+            s_lastAlertSeq = st.alertSeq;
+            fire = st.alertKind != 0;
+        }
+    }
+    uint8_t myHops = s_nt.hopsToBase(C.isBase);
+    portEXIT_CRITICAL(&s_mux);
+    if (seen) return;
+    if (fire && s_onAlert) s_onAlert(st.alertKind, st);
+    if (!C.isBase && st.ttl > 1 && shouldRelay(C.isBase, myHops, 0xff, st.ttl)) {
         Frame f;
         f.len = (uint16_t)len;
         memcpy(f.buf, data, len);
-        if (C.isBase) xQueueSend(s_sumQ, &f, 0);
-        if (shouldRelay(C.isBase, myHops, hh.txHops, hh.ttl)) {
-            PHealth* ph = (PHealth*)f.buf;
-            ph->ttl--;
-            ph->h.src = s_id;
-            ph->txHops = myHops;
-            sealFrame(f.buf, f.len, s_key);
-            xQueueSend(s_relayQ, &f, 0);
-        }
-        return;
+        PState* ps = (PState*)f.buf;
+        ps->ttl--;
+        ps->h.src = s_id;
+        sealFrame(f.buf, f.len, s_key);
+        xQueueSend(s_relayQ, &f, 0);
     }
-    if (type != PT_SUMMARY) return;
+}
+
+static void receiveHealth(const uint8_t* data, int len) {
+    PHealth hh;
+    memcpy(&hh, data, sizeof(hh));
+    if (hh.orig == s_id) return;
+    portENTER_CRITICAL(&s_mux);
+    bool dup = s_ddH.seen(hh.orig, hh.seq);
+    uint8_t myHops = s_nt.hopsToBase(C.isBase);
+    portEXIT_CRITICAL(&s_mux);
+    if (dup) return;
+    Frame f;
+    f.len = (uint16_t)len;
+    memcpy(f.buf, data, len);
+    if (C.isBase) xQueueSend(s_sumQ, &f, 0);
+    if (shouldRelay(C.isBase, myHops, hh.txHops, hh.ttl)) {
+        PHealth* ph = (PHealth*)f.buf;
+        ph->ttl--;
+        ph->h.src = s_id;
+        ph->txHops = myHops;
+        sealFrame(f.buf, f.len, s_key);
+        xQueueSend(s_relayQ, &f, 0);
+    }
+}
+
+static void receiveSummary(const uint8_t* data, int len) {
     PSummaryHead h;
     memcpy(&h, data, sizeof(h));
     if (h.orig == s_id) return;
@@ -314,6 +309,26 @@ static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
         ph->txHops = myHops;
         sealFrame(f.buf, f.len, s_key);
         xQueueSend(s_relayQ, &f, 0);
+    }
+}
+
+static void onEspNow(const uint8_t* mac, const uint8_t* data, int len) {
+    if (len < 2 || data[0] != (kMagicP & 0xff) || data[1] != (kMagicP >> 8)) {
+        if (s_other) s_other(mac, data, len);
+        return;
+    }
+    uint8_t type = openFrame(data, len, s_key);
+    if (!type) { s_rejected++; return; }
+    uint32_t now = millis();
+    switch (type) {
+        case PT_BEACON: receiveBeacon(mac, data, now); break;
+        case PT_ANNOUNCE: receiveAnnounce(data, now); break;
+        case PT_CTRL: receiveControl(data); break;
+        case PT_LAYOUT: receiveLayout(data, len); break;
+        case PT_STATE: receiveState(data, len, now); break;
+        case PT_HEALTH: receiveHealth(data, len); break;
+        case PT_SUMMARY: receiveSummary(data, len); break;
+        default: break;
     }
 }
 
@@ -516,6 +531,8 @@ static void electTask(void*) {
             s_lastJoinMs = now;
             sendCtrl(PC_JOIN, 0, 0, 0, 0xff);
         }
+        if (ev & 7) Serial.printf("[perim] election stack minimum free %u B\n",
+                                 (unsigned)uxTaskGetStackHighWaterMark(nullptr));
     }
 }
 
@@ -539,25 +556,29 @@ void nodeBegin(const NodeConfig& cfg, SummarySink onSummary, BeaconSink onBeacon
     uint8_t fl = (cfg.hasDisplay ? PF_HAS_DISPLAY : 0) | (cfg.displayOn ? PF_DISP_ON : 0);
     s_el.setSelf(s_id, mac, cfg.nodeNum, cfg.joinSeq, fl);
     s_el.setListenUntil(millis() + kElectListenMs);
-    s_links = new PerimLink[kMaxNbr];
+    s_links = runtime::makeArray<PerimLink>(runtime::Memory::MeshLinks,kMaxNbr);
+    if(!s_links){Serial.println("# resource fault: mesh links unavailable");return;}
     for (int i = 0; i < kMaxNbr; i++) s_links[i].k = C.kSigma;
     if (C.lowPower) setCpuFrequencyMhz(80);
     if (C.vbatPin >= 0) { analogSetPinAttenuation(C.vbatPin, ADC_11db); s_vbat = readVbatMv(C.vbatPin, C.vbatDivider); }
-    s_csiQ = xQueueCreate(24, sizeof(RawCsi));
-    s_relayQ = xQueueCreate(8, sizeof(Frame));
-    s_sumQ = xQueueCreate(16, sizeof(Frame));
+    s_csiQ = static_cast<QueueHandle_t>(runtime::createQueue(runtime::Queue::MeshCsi,sizeof(RawCsi)));
+    s_relayQ = static_cast<QueueHandle_t>(runtime::createQueue(runtime::Queue::Relay,sizeof(Frame)));
+    s_sumQ = static_cast<QueueHandle_t>(runtime::createQueue(runtime::Queue::Sink,sizeof(Frame)));
     radioSetChannel(C.channel);
     esp_wifi_set_ps(WIFI_PS_NONE);  // we must hear every neighbour's beacon
+    if(!s_csiQ || !s_relayQ || !s_sumQ){Serial.println("# resource fault: mesh queues unavailable");return;}
     radioCsiStart(s_csiQ, csiFilter);
     radioPromiscuous(true);
     if (!radioEspNowStart(onEspNow)) Serial.println("[perim] ESP-NOW init failed");
-    xTaskCreatePinnedToCore(csiTask, "pcsi", 6144, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(beaconTask, "pbcn", 3072, nullptr, 6, nullptr, 1);
-    xTaskCreatePinnedToCore(relayTask, "prly", 3072, nullptr, 6, nullptr, 1);
+    runtime::startTask(runtime::Task::MeshCsi,csiTask);
+    runtime::startTask(runtime::Task::Beacon,beaconTask);
+    runtime::startTask(runtime::Task::Relay,relayTask);
     // always start the summary sink so a node that is later elected master can ingest
-    xTaskCreatePinnedToCore(sinkTask, "psink", 4096, nullptr, 4, nullptr, 1);
+    runtime::startTask(runtime::Task::Sink,sinkTask);
     s_sinkStarted = true;
-    xTaskCreatePinnedToCore(electTask, "pelct", 3072, nullptr, 4, nullptr, 1);
+    // Role/identity callbacks load NVS and start mDNS on this task.
+    // A hardware canary failure confirmed that 3 KB is insufficient.
+    runtime::startTask(runtime::Task::Election,electTask);
 }
 
 NodeStats nodeStats() {

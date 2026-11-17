@@ -1,14 +1,4 @@
 file,function,ccn
-src/cyd/node_ui.cpp,ui::nodeUiLoop,108
-src/common/perimeter.cpp,csi::perim::PerimMap::applyMetricLayout,104
-src/cyd/field_base.cpp,app::fieldOnMap,101
-src/cyd/ui.cpp,ui::drawHudMap,82
-src/cyd/ui.cpp,ui::loop,76
-src/cyd/ui.cpp,ui::touchSetup,65
-src/common/perim_node.cpp,csi::perim::onEspNow,62
-src/cyd/ui.cpp,ui::buildHud,55
-src/common/perimeter.cpp,csi::perim::PerimMap::update,54
-src/cyd/engine.cpp,app::engineSerialCommand,53
 src/cyd/ui.cpp,ui::drawHudPanel,50
 src/common/sensing.cpp,csi::PresenceEngine::update,50
 src/common/perimeter.cpp,csi::perim::PerimMap::layout,49

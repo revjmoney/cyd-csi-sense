@@ -11,3 +11,17 @@ extern lgfx::LGFX_Device tft;
 
 const char* boardInit(uint8_t rotation, uint32_t spiHz);  // "ILI9341" or "ST7789"
 bool boardTouch(int& x, int& y);
+
+// All normal screens share the original layout; presentation selects color or static 1-bit.
+lgfx::LovyanGFX& uiSurface();
+bool boardUiMonochrome();
+bool boardBeginUiFrame(bool monochrome);
+void boardEndUiFrame();
+void boardSkipUiFrame();
+void boardCancelUiFrame();
+
+void boardPushUiSprite(lgfx::LGFX_Sprite& sprite,int x,int y,int scaleX=1,int scaleY=1);
+
+// One shared fixed transfer tile for every display path (four 320-pixel rows).
+constexpr int kBoardScanRows=4;
+uint16_t* boardScanBuffer();

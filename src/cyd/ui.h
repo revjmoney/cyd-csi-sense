@@ -5,5 +5,6 @@
 namespace ui {
 void splash();     // boot / about screen with the JMSCNC attribution
 void begin();
+void testSprites();  // serial uitest: repeated HUD/WAVE buffer swaps and guard check
 void loop();       // call often; redraws at ~10 fps and handles touch
 }

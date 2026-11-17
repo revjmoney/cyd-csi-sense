@@ -4,9 +4,7 @@
 // PERIMETER MODE runtime on an ESP32 (helper/node build and the CYD base): radio, beacons,
 // CSI per neighbour, summaries, relaying. The logic lives in perimeter.* (host-tested).
 #pragma once
-#include <Arduino.h>
-#include <esp_now.h>
-
+// Plain C++ interface: radio and Arduino dependencies belong in perim_node.cpp.
 #include "perimeter.h"
 
 namespace csi {

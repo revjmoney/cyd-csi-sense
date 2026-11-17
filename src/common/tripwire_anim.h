@@ -58,9 +58,9 @@ void wordCard(bitbit::BitFb& f, const char* text);
 
 namespace csi {
 namespace trip {
-// 1-bit boot splash: JMSCNC wordmark cut in by a sweeping tool, a spinning stock, the
-// tagline typed out, then the signal trace. Holds the last frame after kBootSplashMs.
-constexpr uint32_t kBootSplashMs = 2400;
+// Interference-wave boot sequence, expanding RF bursts and S3NS3M31 reveal.
+// Pure procedural bitmap rendering; holds its final frame after kBootSplashMs.
+constexpr uint32_t kBootSplashMs = 3200;
 void bootSplash(bitbit::BitFb& f, uint32_t tMs, const char* version);
 }  // namespace trip
 }  // namespace csi

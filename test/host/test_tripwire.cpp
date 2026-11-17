@@ -20,7 +20,22 @@ static int litCount(const BitFb& f, int x0, int y0, int x1, int y1) {
     return n;
 }
 
+static void testBoot(){
+    uint8_t guarded[fbBytes(160,120)+16],before[fbBytes(160,120)];
+    memset(guarded,0xa5,sizeof(guarded));BitFb f;fbInit(f,guarded+8,160,120);
+    bootSplash(f,200,"vTEST");memcpy(before,f.p,sizeof(before));
+    bootSplash(f,1500,"vTEST");CHECK(memcmp(before,f.p,sizeof(before))!=0);
+    for(uint32_t t=0;t<4000;t+=33){
+        bootSplash(f,t,"vTEST");
+        for(int i=0;i<8;i++){CHECK(guarded[i]==0xa5);CHECK(guarded[sizeof(guarded)-1-i]==0xa5);}
+    }
+    bootSplash(f,kBootSplashMs,"vTEST");memcpy(before,f.p,sizeof(before));
+    bootSplash(f,0xffffffffu,"vTEST");CHECK(memcmp(before,f.p,sizeof(before))==0);
+    printf("boot: waveform/burst phases change, bounds stay intact, final frame holds\n");
+}
+
 int main() {
+    testBoot();
     uint8_t mem[fbBytes(160, 120)], a[fbBytes(160, 120)], b[fbBytes(160, 120)];
     BitFb f, A, B;
     fbInit(f, mem, 160, 120);

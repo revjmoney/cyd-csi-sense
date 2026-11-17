@@ -21,7 +21,7 @@
 //   3 = PERIMETER  any number of battery ESP32 nodes (helper or "node" firmware) plus the
 //                  CYD as base: they auto-join on CFG_PERIM_CHANNEL, measure every link
 //                  between them and relay per-link motion scores to the CYD's ring map.
-#define CFG_FIELD_MODE 0
+#define CFG_FIELD_MODE 3
 
 // ---- Radio ---------------------------------------------------------------
 // The channel your router is LOCKED to (set a fixed channel in the router; "auto"

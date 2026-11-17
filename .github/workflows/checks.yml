@@ -8,6 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh test/host/run.sh
+      - run: node test/host/test_setup_web.js
   firmware:
     runs-on: ubuntu-latest
     strategy:

@@ -4,6 +4,7 @@
 //
 // Field-test HTTP API. Everything is plain GET (read) / POST with query args, same style
 // as web.cpp. Distances are always reported as estimates with an uncertainty ("est. ±").
+#include "runtime.h"
 #include "web_field.h"
 
 #include <Arduino.h>
@@ -147,11 +148,12 @@ static void sendHealth() {
 // ---------------- events ----------------
 static Event* evBuf() {
     static Event* e = nullptr;  // heap: 96 x 20 B
-    if (!e) e = new Event[kLogMax];
+    if (!e) e = runtime::makeArray<Event>(runtime::Memory::WebEvents,kLogMax);
     return e;
 }
 static void sendEvents() {
     Event* ev = evBuf();
+    if(!ev){S->send(503,"application/json","{\"err\":\"Event buffer unavailable\"}");return;}
     int n = app::fieldEvents(ev, kLogMax);
     int tz = app::fieldTz();
     String o;
@@ -169,6 +171,7 @@ static void sendEvents() {
 }
 static void sendEventsCsv() {
     Event* ev = evBuf();
+    if(!ev){S->send(503,"application/json","{\"err\":\"Event buffer unavailable\"}");return;}
     int n = app::fieldEvents(ev, kLogMax);
     int tz = app::fieldTz();
     String o;
@@ -189,9 +192,10 @@ static void sendReplay() {
     static HeatFrame* fr = nullptr;
     static app::ReplayGeom* g = nullptr;
     static perim::GridCell* cells = nullptr;
-    if (!fr) fr = new HeatFrame[kReplayFrames];
-    if (!g) g = new app::ReplayGeom();
-    if (!cells) cells = new perim::GridCell[perim::kMaxGridCells];
+    if (!fr) fr = runtime::makeArray<HeatFrame>(runtime::Memory::WebReplay,kReplayFrames);
+    if (!g) g = runtime::make<app::ReplayGeom>(runtime::Memory::WebReplayGeom);
+    if (!cells) cells = runtime::makeArray<perim::GridCell>(runtime::Memory::WebCells,perim::kMaxGridCells);
+    if(!fr || !g || !cells){S->send(503,"application/json","{\"err\":\"Replay buffers unavailable\"}");return;}
     int nCells = 0;
     int n = app::fieldReplay(fr, kReplayFrames, *g, &nCells);
     if (n <= 0) { S->send(200, "application/json", "{\"n\":0}"); return; }
@@ -265,7 +269,7 @@ void fieldRoutes(WebServer& srv) {
         bool low = argB("low", false);
         uint16_t mask = (uint16_t)argI("mask", defaultMask(k));
         if (id == 0 || (uint16_t)id == app::perimSelfId()) {
-            const char* why = outPinProblem(pin, true);
+            const char* why = outPinProblem(pin, perim::nodeStats().hasDisplay);
             if (why) return bad(why);
             app::fieldQueueOut(pin, k, low, mask);
         } else {

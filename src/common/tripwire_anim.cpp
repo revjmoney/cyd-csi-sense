@@ -872,69 +872,49 @@ void calmScene(BitFb& f, uint32_t tMs, uint32_t seed) {
 namespace csi {
 namespace trip {
 
-void bootSplash(BitFb& f, uint32_t t, const char* version) {
-    fbClear(f, false);
-    const int W = f.w, H = f.h;
-    // 1. wordmark "JMSCNC" at 4x, revealed left -> right under a cutting tool
-    const char* wm = "JMSCNC";
-    int ww = textW(wm, 4), wx = (W - ww) / 2, wy = 10;
-    float cut = t < 800 ? t / 800.f : 1.f;
-    int cx = wx + (int)(cut * (ww + 4));
-    fbText(f, wx, wy, wm, 4, true);
-    if (cut < 1.f) {
-        fbFill(f, cx, wy - 1, W - cx, 30, false);  // not cut yet
-        fbVLine(f, cx, wy - 6, wy + 30);           // tool
-        fbVLine(f, cx + 1, wy - 6, wy + 30);
-        for (int i = 0; i < 4; i++) {              // chips flying off the cut
-            int px = cx + 3 + (int)((t / 7 + i * 13) % 12), py = wy + 4 + (int)((t / 5 + i * 17) % 22);
-            fbSet(f, px, py, true);
+static void bootWaves(BitFb& f,uint32_t t){
+    float phase=t*.005f,gain=t<800?t/800.f:1.f;
+    for(int layer=0;layer<4;layer++){
+        int previous=f.h/2;
+        for(int x=0;x<f.w;x++){
+            float u=x/(float)f.w;
+            float envelope=.3f+.7f*sinf(u*3.14159265f);
+            float braid=sinf(x*.075f+phase+layer*.7f)+.45f*sinf(x*.17f-phase*1.3f+layer);
+            int y=f.h/2+layer*3-5+(int)(gain*18*envelope*braid);
+            if(x)fbLine(f,x-1,previous,x,y);
+            previous=y;
         }
     }
-    // 2. the stock: a bar with a twist pattern that scrolls (it spins)
-    int sy = 48, sx0 = 26, sx1 = W - 26;
-    fbFrame(f, sx0, sy, sx1 - sx0, 12);
-    fbFill(f, sx0 - 6, sy - 3, 6, 18, true);  // chuck jaws
-    fbFill(f, sx1, sy + 3, 5, 6, true);       // tail centre
-    int ph = (int)(t / 25) % 8;
-    for (int x = sx0 + 2 - 8 + ph; x < sx1 - 1; x += 8)
-        for (int k = 0; k < 10; k++) {
-            int px = x + k / 2;
-            if (px > sx0 && px < sx1 - 1) fbSet(f, px, sy + 1 + k, true);
-        }
-    // 3. tagline, typed
-    const char* l1 = "Spin the stock.";
-    const char* l2 = "Read the signal.";
-    char buf[20];
-    int n1 = t < 800 ? 0 : (int)((t - 800) / 45), n2 = t < 1500 ? 0 : (int)((t - 1500) / 45);
-    int L1 = (int)strlen(l1), L2 = (int)strlen(l2);
-    if (n1 > L1) n1 = L1;
-    if (n2 > L2) n2 = L2;
-    memcpy(buf, l1, n1); buf[n1] = 0;
-    fbText(f, (W - textW(l1, 1)) / 2, 68, buf, 1, true);
-    memcpy(buf, l2, n2); buf[n2] = 0;
-    fbText(f, (W - textW(l2, 1)) / 2, 78, buf, 1, true);
-    if (((t / 200) & 1) && n2 < L2) {  // block cursor after the last typed letter
-        bool first = n1 < L1;
-        const char* l = first ? l1 : l2;
-        int n = first ? n1 : n2;
-        memcpy(buf, l, n);
-        buf[n] = 0;
-        fbFill(f, (W - textW(l, 1)) / 2 + (n ? textW(buf, 1) + 1 : 0), first ? 68 : 78, 5, 7, true);
+}
+static void bootBursts(BitFb& f,uint32_t t){
+    if(t<700)return;
+    int cx=f.w/2,cy=f.h/2+9;
+    for(int pulse=0;pulse<3;pulse++){
+        uint32_t age=(t-700+pulse*400)%1500;
+        int radius=age*(f.w/2+20)/1500;
+        fbCircle(f,cx,cy,radius);
+        if(radius>8)fbCircle(f,cx,cy,radius-2);
     }
-    // 4. the signal: quiet trace that swings in the middle, scrolling
-    if (t > 1200) {
-        float amp = t > 2000 ? 1.f : (t - 1200) / 800.f;
-        int py = -1;
-        for (int x = 8; x < W - 8; x++) {
-            float u = (x - 8) / (float)(W - 16), env = sinf(u * 3.14159f);
-            int y = 98 + (int)(amp * 7 * env * sinf(u * 22 + t * 0.012f));
-            if (py >= 0) fbVLine(f, x, py < y ? py : y, (py < y ? y : py) + 1);
-            py = y;
-        }
+    fbLine(f,cx,cy-7,cx,cy+6);
+    fbLine(f,cx,cy+2,cx-5,cy+9);fbLine(f,cx,cy+2,cx+5,cy+9);
+    fbCircle(f,cx,cy-8,2,true);
+}
+void bootSplash(BitFb& f,uint32_t t,const char* version){
+    if(t>kBootSplashMs)t=kBootSplashMs;
+    fbClear(f,false);
+    for(int y=8;y<f.h-14;y+=16)for(int x=8;x<f.w;x+=16)fbSet(f,x,y);
+    bootWaves(f,t);bootBursts(f,t);
+    if(t>=1300){
+        fbFill(f,0,8,f.w,44,false);
+        const char* mark="S3NS3M31";int width=textW(mark,3),left=(f.w-width)/2;
+        fbText(f,left,12,mark,3,true);
+        if(t<2000){int reveal=(t-1300)*width/700;fbFill(f,left+reveal,10,width-reveal+2,26,false);}
     }
-    fbHLine(f, 0, W, 108);
-    if (version) fbText(f, 2, H - 9, version, 1, true);
-    fbText(f, W - 2 - textW("jmscnc.com", 1), H - 9, "jmscnc.com", 1, true);
+    fbFill(f,0,f.h-25,f.w,25,false);
+    fbTextC(f,f.h-24,t<700?"WAVEFORM":"RF FIELD INITIALIZING",1);
+    fbHLine(f,0,f.w,f.h-13);
+    if(version)fbText(f,2,f.h-9,version,1,true);
+    fbText(f,f.w-2-textW("JMSCNC",1),f.h-9,"JMSCNC",1,true);
 }
 
 }  // namespace trip

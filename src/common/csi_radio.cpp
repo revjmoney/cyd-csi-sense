@@ -9,6 +9,7 @@
 // (LLTF-only CSI configuration, the fixed-rate ping session to the gateway, and the
 //  ESP-NOW broadcast peer + PHY rate setup.) Changes: Arduino-ESP32 wrapper, queue hand-off,
 //  MAC-to-link filter, channel filter off so neighbouring subcarriers stay independent.
+#include "runtime.h"
 #include "csi_radio.h"
 
 #include <string.h>
@@ -98,7 +99,7 @@ bool radioPingStart(uint32_t gatewayIp, uint16_t hz) {
     pc.interval_ms = 1000 / hz;
     pc.timeout_ms = 1000;
     pc.data_size = 1;
-    pc.task_stack_size = 3072;
+    pc.task_stack_size = runtime::pingStackBytes();
     pc.target_addr.type = IPADDR_TYPE_V4;
     pc.target_addr.u_addr.ip4.addr = gatewayIp;
     esp_ping_callbacks_t cbs = {};

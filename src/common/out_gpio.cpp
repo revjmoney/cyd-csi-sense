@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "out_gpio.h"
 
 #include <Arduino.h>
@@ -96,7 +97,7 @@ void outBegin(bool isCyd) {
     s_cyd = isCyd;
     load();
     applyPin(s_cfg);
-    xTaskCreatePinnedToCore(outTask, "fout", 2048, nullptr, 3, nullptr, 1);
+    runtime::startTask(runtime::Task::Output,outTask);
     s_started = true;
 }
 

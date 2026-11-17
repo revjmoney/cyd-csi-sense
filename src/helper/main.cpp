@@ -16,7 +16,11 @@
 //     toward the CYD base (see src/common/perimeter.h)
 // The ping session and ESP-NOW setup are adapted from Espressif esp-csi (Apache-2.0),
 // see src/common/csi_radio.cpp and NOTICE.md.
+#include "runtime.h"
 #include <Arduino.h>
+#include "../cyd/engine.h"
+#include "../cyd/web.h"
+#include "../cyd/field_base.h"
 #include <math.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -119,13 +123,13 @@ static void radioUp() {
         uint8_t m[6];
         esp_read_mac(m, ESP_MAC_WIFI_STA);
         snprintf(ssid, sizeof(ssid), "CSI-HLP-%02X%02X", m[4], m[5]);
-        WiFi.softAP(ssid, CFG_STANDALONE_AP_PASS, S.channel, 0, 1);
+        WiFi.softAP(ssid, credentials().apPass, S.channel, 0, 1);
         s_flags |= HF_SOFTAP;
         if (!macIsZero(S.cydMac)) setSource(S.cydMac);
     } else {
         WiFi.mode(WIFI_STA);
-        const char* ssid = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_SSID : CFG_WIFI_SSID;
-        const char* pass = S.mode == MODE_HOTSPOT ? CFG_HOTSPOT_PASS : CFG_WIFI_PASS;
+        const char* ssid = S.mode == MODE_HOTSPOT ? credentials().hotspotSsid : credentials().wifiSsid;
+        const char* pass = S.mode == MODE_HOTSPOT ? credentials().hotspotPass : credentials().wifiPass;
         s_joined = joinAp(ssid, pass);
         if (s_joined) {
             s_flags |= HF_JOINED;
@@ -233,7 +237,7 @@ static void printPerimStatus() {
                       lv[i].calibrated ? "" : " (calibrating)", lv[i].rssi, lv[i].rate, lv[i].hops, lv[i].vbat);
         perim::RangeModel rm = haveLay ? lc.range : perim::RangeModel();
         perim::LinkRange lr = perim::linkRange(st.id, lv[i].id, lv[i].rssi, rm, nullptr, 0);
-        float px, py;
+        float px=0, py=0;
         bool haveP = findRow(lv[i].id, px, py);
         if (haveMe && haveP) {
             float dx = px - mx, dy = py - my;
@@ -264,22 +268,7 @@ static void printStatus() {
                   (unsigned)s_cfgRx, ap, cyd);
 }
 
-// ---- field outputs on bare nodes (buzzer / piezo / relay on one GPIO) ----
-// PC_OUT arrives on the WiFi task: queue it, apply it from loop() (NVS writes off the WiFi task).
-static volatile bool s_outPending = false;
-static csi::field::OutCfg s_outNew;
-static volatile uint32_t s_ledFlashUntil = 0;
-static void onOutCmd(int pin, uint8_t kind, bool low, uint16_t mask) {
-    s_outNew.pin = (int8_t)pin;
-    s_outNew.kind = (csi::field::OutKind)kind;
-    s_outNew.activeLow = low;
-    s_outNew.mask = mask;
-    s_outPending = true;
-}
-static void onAlertCmd(uint8_t k, const perim::PState&) {
-    csi::field::outFire((csi::field::AlertKind)k);
-    if (k == csi::field::AK_WALK || k == csi::field::AK_TEST) s_ledFlashUntil = millis() + 400;  // walk-test flash
-}
+// Serial output configuration for legacy helper mode.
 static void applyOut(const csi::field::OutCfg& c) {
     if (!csi::field::outSetConfig(c)) Serial.printf("[out] rejected: %s\n", csi::field::outLastError());
     csi::field::OutCfg a = csi::field::outConfig();
@@ -290,14 +279,16 @@ static void applyOut(const csi::field::OutCfg& c) {
 static void handleSerial() {
     static char line[64];
     static int n = 0;
-    while (Serial.available()) {
+    int serialBudget=64;
+    while (Serial.available() && serialBudget-->0) {
         char c = Serial.read();
         if (c == '\r') continue;
         if (c != '\n') { if (n < 63) line[n++] = c; continue; }
         line[n] = 0;
         n = 0;
         int v;
-        if (!strcmp(line, "status")) printStatus();
+        if (!strcmp(line,"resources"))runtime::report();
+        else if (!strcmp(line, "status")) printStatus();
         else if (sscanf(line, "mode %d", &v) == 1 && v >= 0 && v < MODE_COUNT) { S.mode = v; settingsSave(S); ESP.restart(); }
         else if (sscanf(line, "tx %d", &v) == 1) {
             if (txHzValid(v)) { S.txHz = v; settingsSave(S); }
@@ -356,82 +347,49 @@ void setup() {
     delay(200);
     Serial.printf("\n%s\nHELPER v%s  -  Spin the stock. Read the signal.\n", CSI_SENSE_ATTRIB, CSI_SENSE_VERSION);
     settingsLoad(S);
-    s_perim = kNodeBuild || S.mode == MODE_PERIMETER;
+    runtime::configure(S.mode==MODE_PERIMETER,false);
+    s_perim = kNodeBuild || S.mode == MODE_PERIMETER || credentials().setupDone;
     if (s_perim) {
-        // PERIMETER node: plain STA on the fixed channel, no AP join, no 100 Hz helper stream
-        Serial.printf("[node] PERIMETER node%s, channel %d\n", kNodeBuild ? " (node build)" : "", CFG_PERIM_CHANNEL);
-        WiFi.persistent(false);
-        WiFi.mode(WIFI_STA);
-        WiFi.disconnect(false, false);
-        perim::NodeConfig nc;
-        nc.isBase = false;
-        nc.nodeBuild = kNodeBuild;
-        nc.channel = CFG_PERIM_CHANNEL;
-        nc.beaconHz = CFG_PERIM_BEACON_HZ;
-        nc.lowPower = CFG_PERIM_LOW_POWER;
-        nc.vbatPin = CFG_NODE_VBAT_PIN;
-        nc.vbatDivider = CFG_NODE_VBAT_DIVIDER;
-        nc.kSigma = CFG_PERIM_K;
-        nc.group = CFG_PERIM_GROUP;
-        {
-            Preferences pr;
-            if (pr.begin("perimnode", true)) {
-                nc.nodeNum = pr.getUChar("num", 0);
-                nc.joinSeq = pr.getUInt("join", 0);
-                nc.displayOn = pr.getUChar("disp", 1) != 0;
-                nc.vbatPin = pr.getChar("vbp", (int8_t)nc.vbatPin);  // serial "vbat" override
-                nc.vbatDivider = pr.getFloat("vbd", nc.vbatDivider);
-                pr.end();
-            }
-        }
-        auto ident = [](uint8_t num, uint32_t js) {
-            Preferences pr;
-            pr.begin("perimnode", false);
-            pr.putUChar("num", num);
-            pr.putUInt("join", js);
-            pr.end();
-        };
-        auto disp = [](bool on) {
-            Preferences pr;
-            pr.begin("perimnode", false);
-            pr.putUChar("disp", on ? 1 : 0);
-            pr.end();
-        };
-        perim::nodeBegin(nc, nullptr, nullptr, onEspNow, nullptr, disp, ident);
-        csi::field::outBegin(false);
-        {
-            csi::field::OutCfg a = csi::field::outConfig();
-            perim::nodeSetOutInfo(a.pin, a.kind, a.activeLow);
-        }
-        perim::nodeSetFieldHooks(nullptr, onAlertCmd, onOutCmd);
-        printStatus();
+        app::engineBegin();
+        web::begin();
+        runtime::addService(runtime::Service::Field,app::fieldLoop);
+        runtime::addService(runtime::Service::Web,web::loop);
+        Serial.println("# bare control/node: dashboard http://192.168.4.1");
         return;
     }
     radioUp();
-    s_q = xQueueCreate(32, sizeof(RawCsi));
+    s_q = static_cast<QueueHandle_t>(runtime::createQueue(runtime::Queue::HelperCsi,sizeof(RawCsi)));
+    if(!s_q){Serial.println("# resource fault: helper queue unavailable");return;}
     radioCsiStart(s_q, linkFilter);
     radioPromiscuous(true);
     if (!radioEspNowStart(onEspNow)) Serial.println("[helper] ESP-NOW init failed");
-    xTaskCreatePinnedToCore(processTask, "csi", 6144, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(txTask, "tx", 4096, nullptr, 6, nullptr, 1);
+    runtime::startTask(runtime::Task::HelperCsi,processTask);
+    runtime::startTask(runtime::Task::HelperTx,txTask);
     printStatus();
 }
 
 void loop() {
-    handleSerial();
-    if (s_perim) {  // LED: short blink every 2 s, fast blink while alone; off in low-power
-        if (!CFG_PERIM_LOW_POWER) {
-            bool alone = perim::nodeStats().neighbors == 0;
-            uint32_t ph = millis() % (alone ? 400 : 2000);
-            bool flash = (int32_t)(s_ledFlashUntil - millis()) > 0;
-            digitalWrite(kLedPin, flash || ph < (alone ? 200 : 60));
+    if (s_perim) {
+        static char line[96]; static int n=0;
+        int serialBudget=64;
+        while (Serial.available() && serialBudget-->0) {
+            char c=Serial.read();
+            if(c=='\r') continue;
+            if(c=='\n') { line[n]=0; if(!strcmp(line,"status")) {app::engineSerialCommand("diagnostics");if(app::settings().mode==MODE_PERIMETER)printPerimStatus();} else app::engineSerialCommand(line); n=0; }
+            else if(n<95) line[n++]=c;
         }
-        if (s_outPending) {
-            s_outPending = false;
-            csi::field::OutCfg c = s_outNew;
-            applyOut(c);
+        if(!CFG_PERIM_LOW_POWER) {
+            bool alone=perim::nodeStats().neighbors==0;
+            uint32_t phase=millis()%(alone?400:2000);
+            perim::StateCache state;
+            bool alarm=perim::nodeCopyState(state) && millis()-state.rxMs<6000 && (state.s.flags&(perim::SF_ALARM|perim::SF_DISPLAY_TEST));
+            digitalWrite(kLedPin,alarm ? (millis()/100)%2 : phase<(alone?200:60));
         }
+        runtime::poll();
+        delay(5);
+        return;
     }
+    handleSerial();
     static uint32_t lastStat = 0;
     if (millis() - lastStat > 10000) { lastStat = millis(); printStatus(); }
     if (s_restart) {

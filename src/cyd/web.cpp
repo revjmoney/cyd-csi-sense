@@ -10,6 +10,7 @@
 #include "json_esc.h"
 #include "perim_base.h"
 #include "web_field.h"
+#include "field_base.h"
 #include "web_index_gz.h"
 
 using namespace csi;
@@ -46,13 +47,16 @@ static void sendState() {
     }
     o += "],\"zones\":[";
     app::zonesLock();
-    ZoneModel& m = app::zones();
+    auto* zoneModel=app::zones();
+    if(zoneModel){
+    ZoneModel& m = *zoneModel;
     for (int z = 0; z < m.count; z++) {
         char zn[jsonEscCap(kZoneNameLen)];
         jsonEscape(zn, sizeof(zn), m.zones[z].name);
         snprintf(b, sizeof(b), "%s{\"n\":\"%s\",\"x\":%u,\"y\":%u,\"s\":%u}", z ? "," : "", zn, m.zones[z].x,
                  m.zones[z].y, m.zones[z].n);
         o += b;
+    }
     }
     app::zonesUnlock();
     o += "],\"hist\":[";
@@ -76,11 +80,8 @@ static void sendWave() {
 
 // PERIMETER map: nodes, links (score), contact estimate and trail, all in map units 0..1000
 static void sendPerim() {
-    static perim::PerimMap* mp = nullptr;  // heap: static DRAM is tight
-    static perim::MapMorph* dp = nullptr;  // on-screen positions (glide), heap too
-    if (!mp) mp = new perim::PerimMap;
-    if (!dp) dp = new perim::MapMorph;
-    perim::PerimMap& m = *mp;
+    perim::PerimMap& m=app::perimViewMap();
+    perim::MapMorph* dp=&app::perimViewMorph();
     String o;
     char b[512];
     if (!app::perimActive()) { s_srv.send(200, "application/json", "{\"on\":false}"); return; }
@@ -156,7 +157,49 @@ static void sendPerim() {
 
 static volatile bool s_applyPending = false;
 
+static void setupStatus() {
+    const Credentials& c=credentials();
+    char wifi[jsonEscCap(33)], hot[jsonEscCap(33)], b[640];
+    jsonEscape(wifi,sizeof(wifi),c.wifiSsid);jsonEscape(hot,sizeof(hot),c.hotspotSsid);
+    snprintf(b,sizeof(b),"{\"setupDone\":%s,\"wifiSsid\":\"%s\",\"hotspotSsid\":\"%s\",\"mode\":%u,\"retro\":%s,\"master\":%s}",c.setupDone?"true":"false",wifi,hot,app::settings().mode,app::perimTheme()==app::THEME_RETRO?"true":"false",app::perimIsMaster()?"true":"false");
+    s_srv.send(200,"application/json",b);
+}
+static void saveSetup() {
+    Credentials c=credentials();
+    if(s_srv.arg("defaults")=="1") credentialsDefaults(c);
+    struct Input {const char* key;char* dst;size_t cap;bool secret;};
+    Input inputs[]={{"wifiSsid",c.wifiSsid,sizeof(c.wifiSsid),false},{"wifiPass",c.wifiPass,sizeof(c.wifiPass),true},{"hotspotSsid",c.hotspotSsid,sizeof(c.hotspotSsid),false},{"hotspotPass",c.hotspotPass,sizeof(c.hotspotPass),true},{"apPass",c.apPass,sizeof(c.apPass),true},{"group",c.group,sizeof(c.group),true}};
+    for(auto& f:inputs) {
+        if(!s_srv.hasArg(f.key))continue;
+        String value=s_srv.arg(f.key);
+        if(f.secret&&value.isEmpty())continue; // blank password preserves existing value
+        if(value.length()>=f.cap){s_srv.send(400,"application/json","{\"ok\":false,\"err\":\"Field too long\"}");return;}
+        memcpy(f.dst,value.c_str(),value.length()+1);
+    }
+    if(s_srv.arg("clearWifi")=="1")c.wifiPass[0]=0;
+    if(s_srv.arg("clearHotspot")=="1")c.hotspotPass[0]=0;
+    const char* why=credentialsProblem(c);
+    if(why){s_srv.send(400,"application/json",String("{\"ok\":false,\"err\":\"")+why+"\"}");return;}
+    int mode=s_srv.hasArg("mode")?s_srv.arg("mode").toInt():app::settings().mode;
+    if(mode<0||mode>=MODE_COUNT){s_srv.send(400,"application/json","{\"ok\":false,\"err\":\"Invalid mode\"}");return;}
+    bool sourceChanged=strcmp(c.wifiSsid,credentials().wifiSsid) || strcmp(c.hotspotSsid,credentials().hotspotSsid) || mode!=app::settings().mode;
+    c.setupDone=true;
+    if(!credentialsSave(c)){s_srv.send(500,"application/json","{\"ok\":false,\"err\":\"Save failed\"}");return;}
+    if(sourceChanged) memset(app::settings().apBssid,0,6);
+    app::settings().mode=(uint8_t)mode;
+    app::perimSetTheme(s_srv.arg("retro")=="1"?app::THEME_RETRO:app::THEME_COLOR);
+    s_srv.send(200,"application/json","{\"ok\":true,\"rebooting\":true}");
+    s_applyPending=true;
+}
+
 void begin() {
+    s_srv.on("/api/setup",HTTP_GET,setupStatus);
+    s_srv.on("/api/setup",HTTP_POST,saveSetup);
+    s_srv.on("/api/display-test",HTTP_POST,[]{
+        if(app::perimActive() && !app::perimIsMaster()){s_srv.send(409,"application/json","{\"ok\":false}");return;}
+        app::fieldDisplayTest(s_srv.arg("outputs")=="1");
+        s_srv.send(200,"application/json","{\"ok\":true,\"test\":true,\"duration\":25}");
+    });
     s_srv.on("/", HTTP_GET, sendIndex);
     s_srv.on("/api/state", HTTP_GET, sendState);
     s_srv.on("/api/wave", HTTP_GET, sendWave);

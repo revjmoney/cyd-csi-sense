@@ -2,7 +2,7 @@
 <!-- CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
      SPDX-License-Identifier: GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md). -->
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CYD-CSI-SENSE by JMSCNC</title>
+<title>S3NS3M31 感美 by JMSCNC</title>
 <style>
 /* JMSCNC device theme (Jason's spec): pure black, orange frames, light grey text, red alerts */
 :root{--bg:#000;--or:#FF8C00;--dor:#7a4300;--tx:#C8C8C8;--dim:#6e6e6e;--red:#FF2020;--dred:#700a0a}
@@ -34,6 +34,25 @@ footer{padding:14px;color:var(--dim);font-size:12px;text-align:center;border-top
 </style></head><body>
 <header><span class="wm">JMSCNC</span><h1>CYD-CSI-SENSE <small>by JMSCNC</small></h1><span class="dim mono" id="mode"></span></header>
 <main>
+<section class="card" id="setupCard"><h2>S3NS3M31 感美 — Setup</h2>
+<p id="setupIntro">Choose your options, then Save & Start. Settings are stored on this unit.</p>
+<button id="wizardStart">Walk me through setup</button><button id="defaultsStart">Use defaults & start</button>
+<div id="setupForm" hidden>
+<div data-step="0"><h3>1. Use</h3><p>The first unit becomes control center; later units join automatically.</p><label>Mode <select id="setupMode"><option value="3">Camp mesh (default)</option><option value="0">Solo Wi-Fi sensing</option><option value="1">Phone hotspot</option><option value="2">Helper standalone</option></select></label></div>
+<div data-step="1" hidden><h3>2. All CYD displays</h3><label>Style <select id="setupStyle"><option value="0">Full color</option><option value="1">Animated 1-bit</option></select></label></div>
+<div data-step="2" hidden><h3>3. Networks & all four passwords</h3><p>Blank password keeps its saved value. Shared first-boot AP password: <b>csisense</b>. Use the same perimeter passphrase on every node.</p>
+<label>Router SSID <input id="wifiSsid" maxlength="32"></label><br>
+<label>Router Wi-Fi password <input type="password" id="wifiPass" maxlength="63" autocomplete="new-password"></label><label><input type="checkbox" id="clearWifi">Open network (clear)</label><br>
+<label>Phone-hotspot SSID <input id="hotspotSsid" maxlength="32"></label><br>
+<label>Phone-hotspot password <input type="password" id="hotspotPass" maxlength="63" autocomplete="new-password"></label><label><input type="checkbox" id="clearHotspot">Open hotspot (clear)</label><br>
+<label>Dashboard/AP password <input type="password" id="apPass" maxlength="63" autocomplete="new-password"></label><br>
+<label>Perimeter-group passphrase <input type="password" id="group" maxlength="64" autocomplete="new-password"></label></div>
+<div data-step="3" hidden><h3>4. Review & save</h3><p id="setupReview"></p><p>Save reboots this unit. Reconnect if you changed the AP password. Update the group on every unit when changing the mesh passphrase.</p></div>
+<div style="margin-top:12px"><button id="setupBack">Back</button><button id="setupNext">Next</button><button id="setupSave" hidden>Save & Start</button><button id="setupCancel">Cancel</button></div></div>
+<p id="setupResult" role="status"></p>
+<button id="displayTest">TEST DISPLAYS</button> <button id="alertTest">TEST ALERTS (outputs)</button><p>Display test runs 25 seconds. Alert test also operates configured buzzers/relays and logs a TEST event; future notification adapters can consume it.</p>
+</section>
+
 <section class="card"><h2>Presence</h2><div id="ct" class="contact"></div><div id="st" class="state">...</div>
 <div class="mono">motion <span id="ml"></span></div><div class="bar"><i id="mb"></i><b></b></div>
 <div class="mono" id="br">breathing --</div><div class="mono" id="zn">zone --</div><div class="warn" id="dw">baseline drift: rebaseline</div></section>
@@ -275,4 +294,12 @@ $('wcal').onclick=()=>post('/api/wiz?a=cal&m='+$('wm').value).then(r=>{if(r&&r.o
 $('eclr').onclick=()=>{if(confirm('Clear the event log?'))post('/api/events/clear').then(events)};$('rpgo').onclick=replayLoad;
 syncTime();field();health();tune();events();replayLoad();
 setInterval(field,1000);setInterval(health,2000);setInterval(tune,1500);setInterval(events,4000);setInterval(tapes,2000);setInterval(replayDraw,100);
+
+let setupStep=0,setupState=null;
+function setupPage(){document.querySelectorAll('[data-step]').forEach(e=>e.hidden=+e.dataset.step!==setupStep);$('setupBack').disabled=!setupStep;$('setupNext').hidden=setupStep===3;$('setupSave').hidden=setupStep!==3;$('setupReview').textContent=`Mode: ${$('setupMode').selectedOptions[0].text}; displays: ${$('setupStyle').selectedOptions[0].text}. Credentials remain private and are not returned by the API.`}
+async function loadSetup(){try{setupState=await j('/api/setup');$('wifiSsid').value=setupState.wifiSsid;$('hotspotSsid').value=setupState.hotspotSsid;$('setupMode').value=setupState.mode;$('setupStyle').value=setupState.retro?'1':'0';if(!setupState.setupDone){$('setupIntro').textContent='Welcome! Use the defaults or follow the first-time setup wizard.';$('setupForm').hidden=false;setupPage()}}catch(e){$('setupResult').textContent='Setup status unavailable; retry.'}}
+$('wizardStart').onclick=()=>{$('setupForm').hidden=false;setupStep=0;setupPage()};$('setupCancel').onclick=()=>{$('setupForm').hidden=true};$('setupBack').onclick=()=>{setupStep=Math.max(0,setupStep-1);setupPage()};$('setupNext').onclick=()=>{setupStep=Math.min(3,setupStep+1);setupPage()};
+async function saveSetup(defaults=false){const form=new URLSearchParams();form.set('defaults',defaults?'1':'0');form.set('mode',defaults?'3':$('setupMode').value);form.set('retro',defaults?'0':$('setupStyle').value);if(!defaults)for(const k of ['wifiSsid','wifiPass','hotspotSsid','hotspotPass','apPass','group'])form.set(k,$(k).value);form.set('clearWifi',$('clearWifi').checked?'1':'0');form.set('clearHotspot',$('clearHotspot').checked?'1':'0');try{const r=await fetch('/api/setup',{method:'POST',body:form});const v=await r.json();$('setupResult').textContent=v.ok?'Saved. Rebooting — reconnect to the dashboard.':v.err||'Save failed';if(v.ok)for(const k of ['wifiPass','hotspotPass','apPass','group'])$(k).value=''}catch(e){$('setupResult').textContent='Save failed; check the connection.'}}
+$('setupSave').onclick=()=>saveSetup();$('defaultsStart').onclick=()=>saveSetup(true);
+$('displayTest').onclick=()=>post('/api/display-test?outputs=0');$('alertTest').onclick=()=>post('/api/display-test?outputs=1');loadSetup();
 </script></body></html>

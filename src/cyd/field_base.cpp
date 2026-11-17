@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "field_base.h"
 
 #include <Arduino.h>
@@ -53,6 +54,7 @@ static uint32_t s_lastTripMs = 0;
 static bool s_haveTrip = false;
 static int s_lostN = 0;
 static bool s_stateDirty = true;
+static uint32_t s_displayTestUntil=0;
 static uint32_t s_lastStateMs = 0;
 
 static TripEdges s_trips;  // per-link trip state between ticks (rising edges)
@@ -354,7 +356,9 @@ static bool buildState(uint32_t now, PState& out) {
     out = PState();
     out.mode = (uint8_t)s_eff;
     out.flags = (s_walk ? SF_WALK : 0) | (s_alarm ? SF_ALARM : 0) | (s_invert ? SF_INVERT : 0) |
-                (s_test ? SF_TEST : 0) | (s_learning ? SF_LEARN : 0) | (s_match >= 0 ? SF_SCHED : 0);
+                (s_test ? SF_TEST : 0) | (s_learning ? SF_LEARN : 0) | (s_match >= 0 ? SF_SCHED : 0) |
+                (perimTheme()==THEME_COLOR ? SF_COLOR : 0) |
+                ((s_displayTestUntil && (int32_t)(s_displayTestUntil-now)>0) ? SF_DISPLAY_TEST : 0);
     out.alertKind = (uint8_t)s_lastKind;
     out.alertSeq = s_alertSeq;
     out.linkA = s_haveTrip ? s_lastA : 0;
@@ -373,6 +377,7 @@ static bool buildState(uint32_t now, PState& out) {
 bool fieldOnMap(PerimMap& m, const MapMorph& disp, uint32_t now, PState& out) {
     if (!s_fm) return false;
     L();
+    if(s_displayTestUntil && (int32_t)(now-s_displayTestUntil)>=0) {s_displayTestUntil=0;s_stateDirty=true;}
     applyPending(m, now);
     tickArm(m, now);
     TripScan t;
@@ -403,7 +408,37 @@ void fieldQueueOut(int pin, uint8_t kind, bool low, uint16_t mask) {
     s_pendOutPin = pin;  // last: marks it pending
 }
 
+void fieldDisplayTest(bool outputs) {
+    if(perimActive() && !perimIsMaster()) return;
+    if(!s_fm) fieldBegin();
+    L();
+    s_displayTestUntil=millis()+25000;
+    if(!s_displayTestUntil)s_displayTestUntil=1;
+    s_stateDirty=true;
+    if(outputs) {
+        if(perimActive()) s_pendAlert=AK_TEST;
+        else {
+#ifdef CSI_ROLE_CYD
+            outBegin(true);
+#else
+            outBegin(false);
+#endif
+            alert(AK_TEST);logEv(EV_TEST,0,0,0,0,AK_TEST,millis());
+        }
+    }
+    else logEv(EV_TEST,0,0,0,0,0,millis());
+    U();
+}
+
 void fieldLoop() {
+    // Save only actual master-style changes, so followers retain the choice on failover.
+    if(perimActive() && !perimIsMaster()) {
+        StateCache state;
+        if(nodeCopyState(state) && millis()-state.rxMs<6000) {
+            UiTheme theme=(state.s.flags&SF_COLOR)?THEME_COLOR:THEME_RETRO;
+            if(theme!=perimTheme())perimSetTheme(theme);
+        }
+    }
     if (s_pendOutPin != -2) {
         OutCfg c;
         c.pin = (int8_t)s_pendOutPin;
@@ -427,12 +462,15 @@ void fieldInstall() {
 
 void fieldBegin() {
     if (s_fm) return;
-    s_fm = xSemaphoreCreateMutex();
-    s_log = new EventLog;
-    s_rep = new HeatReplay;
-    s_geom = new ReplayGeom();
-    s_geomPend = new ReplayGeom();
-    memset(s_geom, 0, sizeof(ReplayGeom));
+    s_fm = static_cast<SemaphoreHandle_t>(runtime::createMutex(runtime::Mutex::Field));
+    if(!s_log)s_log = runtime::make<EventLog>(runtime::Memory::EventLog);
+    if(!s_rep)s_rep = runtime::make<HeatReplay>(runtime::Memory::Replay);
+    if(!s_geom)s_geom = runtime::make<ReplayGeom>(runtime::Memory::ReplayGeom);
+    if(!s_geomPend)s_geomPend = runtime::make<ReplayGeom>(runtime::Memory::ReplayPending);
+    if(!s_fm || !s_log || !s_rep || !s_geom || !s_geomPend){
+        s_fm=nullptr;  // mutex lifetime belongs to the controller
+        Serial.println("# resource fault: field service unavailable");return;
+    }
     loadField();
     loadCal();
     L();
@@ -461,6 +499,8 @@ void fieldView(FieldView& v) {
     v.schedMatch = s_match;
     v.schedOn = false;
     for (auto& w : s_sched) v.schedOn |= w.used;
+    if(s_displayTestUntil && (int32_t)(now-s_displayTestUntil)>=0)s_displayTestUntil=0;
+    v.displayTest=s_displayTestUntil && (int32_t)(s_displayTestUntil-now)>0;
     v.walk = s_walk;
     v.test = s_test;
     v.invert = s_invert;

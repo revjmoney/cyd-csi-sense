@@ -10,11 +10,15 @@
 
 namespace app {
 
+void perimLoadUi();
 void perimBegin();                       // WiFi must already be up on CFG_PERIM_CHANNEL
 bool perimActive();
 bool perimIsMaster();
 // Thread-safe copy for the UI / web. disp (optional) gets the on-screen node positions
 // (the 1 s glide when the layout moves a node), copied under the same lock.
+// Main-controller services share these views; workers keep using locked perimCopy.
+csi::perim::PerimMap& perimViewMap();
+csi::perim::MapMorph& perimViewMorph();
 void perimCopy(csi::perim::PerimMap& out, csi::perim::MapMorph* disp = nullptr);
 void perimPlace(uint16_t id, int x, int y); // manual freeform placement (saved)
 void perimAssignSlot(uint16_t id, int slot); // slot < 0 clears; saved

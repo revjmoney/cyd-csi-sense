@@ -606,16 +606,17 @@ static bool segCross(float ax, float ay, float bx, float by, float cx, float cy,
     return true;
 }
 
-void PerimMap::update(uint32_t nowMs) {
-    if (layoutDirty) layout();
+void PerimMap::updateLostNodes(uint32_t nowMs) {
     // NODE LOST: heard earlier, silent now. A lost node is never shown as CLEAR.
     for (auto& n : nodes) {
         if (!n.used || n.id == baseId || !n.heard) continue;
         bool silent = nowMs - n.lastMs > kLostMs;
         if (silent && !n.lost) { n.lost = true; n.lostSinceMs = nowMs; }
     }
+}
+
+void PerimMap::updateLinkScores(uint32_t nowMs, bool learn) {
     // Per-link tuning: effective score, trip with time-to-clear, learn window peaks.
-    bool learn = learning(nowMs);
     for (auto& l : links) {
         if (!l.used) continue;
         float raw = l.score(nowMs);
@@ -636,6 +637,9 @@ void PerimMap::update(uint32_t nowMs) {
             }
         }
     }
+}
+
+void PerimMap::finishLearning(bool learn) {
     if (learnUntilMs && !learn && !learnDone) {
         learnedLinks = 0;
         for (auto& l : links) {
@@ -647,6 +651,9 @@ void PerimMap::update(uint32_t nowMs) {
         learnDone = true;
         learnUntilMs = 0;
     }
+}
+
+int PerimMap::collectContactLinks() {
     auto& d = contactScratch_;
     int nd = 0;
     float best = 0;
@@ -664,26 +671,37 @@ void PerimMap::update(uint32_t nowMs) {
     }
     contact.strength = best;
     contact.nLinks = nd;
-    if (nd > 0) {
-        // crossings of disturbed links (not sharing a node) are the best evidence
-        float sx = 0, sy = 0, sw = 0;
-        for (int i = 0; i < nd; i++)
-            for (int j = i + 1; j < nd; j++) {
-                if (d[i].a == d[j].a || d[i].a == d[j].b || d[i].b == d[j].a || d[i].b == d[j].b) continue;
-                float px, py;
-                if (segCross(d[i].ax, d[i].ay, d[i].bx, d[i].by, d[j].ax, d[j].ay, d[j].bx, d[j].by, px, py)) {
-                    float w = sqrtf(d[i].w * d[j].w);
-                    sx += w * px; sy += w * py; sw += w;
-                }
-            }
-        if (sw <= 0) {  // otherwise: weighted centroid of the disturbed link midpoints
-            for (int i = 0; i < nd; i++) {
-                sx += d[i].w * 0.5f * (d[i].ax + d[i].bx);
-                sy += d[i].w * 0.5f * (d[i].ay + d[i].by);
-                sw += d[i].w;
+    return nd;
+}
+
+void PerimMap::estimateContactPosition(int nd, float& x, float& y) const {
+    const auto& d = contactScratch_;
+    // crossings of disturbed links (not sharing a node) are the best evidence
+    float sx = 0, sy = 0, sw = 0;
+    for (int i = 0; i < nd; i++)
+        for (int j = i + 1; j < nd; j++) {
+            if (d[i].a == d[j].a || d[i].a == d[j].b || d[i].b == d[j].a || d[i].b == d[j].b) continue;
+            float px, py;
+            if (segCross(d[i].ax, d[i].ay, d[i].bx, d[i].by, d[j].ax, d[j].ay, d[j].bx, d[j].by, px, py)) {
+                float w = sqrtf(d[i].w * d[j].w);
+                sx += w * px; sy += w * py; sw += w;
             }
         }
-        float ex = sx / sw, ey = sy / sw;
+    if (sw <= 0) {  // otherwise: weighted centroid of the disturbed link midpoints
+        for (int i = 0; i < nd; i++) {
+            sx += d[i].w * 0.5f * (d[i].ax + d[i].bx);
+            sy += d[i].w * 0.5f * (d[i].ay + d[i].by);
+            sw += d[i].w;
+        }
+    }
+    x = sx / sw;
+    y = sy / sw;
+}
+
+void PerimMap::updateContact(uint32_t nowMs, int nd) {
+    if (nd > 0) {
+        float ex, ey;
+        estimateContactPosition(nd, ex, ey);
         if (!contact.active) {
             contact.active = true;
             contact.sinceMs = nowMs;
@@ -706,6 +724,9 @@ void PerimMap::update(uint32_t nowMs) {
     } else if (contact.active && nowMs - lastActiveMs_ > 5000) {
         contact.active = false;
     }
+}
+
+void PerimMap::updateContactTrend() {
     // trend: is the estimate moving toward the base on the map? (map geometry, not range)
     contact.trend = 0;
     int bi = findNode(baseId);
@@ -718,6 +739,16 @@ void PerimMap::update(uint32_t nowMs) {
         if (toward > 25) contact.trend = 1;
         else if (toward < -25) contact.trend = -1;
     }
+}
+
+void PerimMap::update(uint32_t nowMs) {
+    if (layoutDirty) layout();
+    updateLostNodes(nowMs);
+    bool learn = learning(nowMs);
+    updateLinkScores(nowMs, learn);
+    finishLearning(learn);
+    updateContact(nowMs, collectContactLinks());
+    updateContactTrend();
     tickGrid(nowMs);
 }
 

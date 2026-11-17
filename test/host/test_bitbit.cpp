@@ -5,11 +5,47 @@
 #include <stdio.h>
 #include <string.h>
 #include "bitbit.h"
+#include "mono.h"
 using namespace csi::bitbit;
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
+static void testRowExpansion() {
+    uint8_t bits[1]={0};BitFb f;fbInit(f,bits,3,1);fbSet(f,0,0);fbSet(f,2,0);
+    uint16_t row[14];for(auto& v:row)v=0x1234;
+    CHECK(fbExpandRow2x(f,0,0xfd20,0,row,12));
+    for(int y=0;y<2;y++)for(int x=0;x<6;x++)CHECK(row[y*6+x]==(x<2||x>=4?0xfd20:0));
+    CHECK(row[12]==0x1234 && row[13]==0x1234);
+    CHECK(!fbExpandRow2x(f,0,0,0,row,11));CHECK(!fbExpandRow2x(f,1,0,0,row,12));
+    CHECK(fbExpandRow2x(f,0,0,0xffff,row,12));CHECK(row[0]==0 && row[2]==0xffff);
+    printf("retro rows: 2x expansion, inversion and buffer limits passed\n");
+}
+
 int main() {
+    const uint8_t packed[]={0x1e,0x40};
+    CHECK(csi::palette4Index(packed,0)==1 && csi::palette4Index(packed,1)==14);
+    CHECK(csi::palette4Index(packed,2)==4 && csi::palette4Index(packed,3)==0);
+    CHECK(csi::monoIndex(0,0,0)==0);
+    CHECK(csi::monoIndex(20,20,20)==0);
+    CHECK(csi::monoIndex(30,30,30)==1);
+    CHECK(csi::monoIndex(70,70,70)==2);
+    CHECK(csi::monoIndex(100,100,100)==3);
+    CHECK(csi::monoIndex(255,140,0)==3);
+    CHECK(csi::monoIndex(255,32,32)==3);
+    CHECK(csi::monoIndex(200,200,200)==3);
+
+    for(int level=0;level<4;level++){
+        const uint8_t value[4]={0,30,70,200};
+        const int expected[4]={0,3,10,16};
+        int lit=0;
+        for(int y=0;y<4;y++)for(int x=0;x<4;x++){
+            bool pixel=csi::monoPixel(value[level],value[level],value[level],x,y);
+            lit+=pixel;
+            CHECK(pixel==csi::monoPixel(value[level],value[level],value[level],x+4,y+4));
+        }
+        CHECK(lit==expected[level]);
+    }
+    testRowExpansion();
     uint8_t buf[fbBytes(64, 32)];
     BitFb f;
     fbInit(f, buf, 64, 32);

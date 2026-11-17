@@ -5,6 +5,7 @@
 // GPL-3.0-or-later). Panel/touch pin map and the ILI9341-vs-ST7789 probe (register 0xDA)
 // follow bdring's FluidDial CYD support (GPL-3.0). Touch calibration measured on Jason's CYDs.
 #include "board.h"
+#include "mono.h"
 
 lgfx::LGFX_Device tft;
 
@@ -108,4 +109,65 @@ bool boardTouch(int& x, int& y) {
     x = x < 0 ? 0 : x >= w ? w - 1 : x;
     y = y < 0 ? 0 : y >= h ? h - 1 : y;
     return true;
+}
+
+// Convert drawing colors at the existing panel boundary: no full-screen canvas.
+namespace {
+bool uiMono=false, converterSaved=false;
+lgfx::color_conv_t colorConverter;
+uint32_t mono888(uint32_t c){return csi::monoIndex(c>>16,(c>>8)&255,c&255)?0xffff:0;}
+uint32_t mono565(uint32_t c){return mono888(lgfx::LovyanGFX::color16to24(c));}
+uint32_t mono332(uint32_t c){return mono565(lgfx::LovyanGFX::color8to16(c));}
+}
+lgfx::LovyanGFX& uiSurface(){return tft;}
+bool boardUiMonochrome(){return uiMono;}
+bool boardBeginUiFrame(bool monochrome){
+    bool changed=uiMono!=monochrome;
+    auto* conv=tft.getColorConverter();
+    if(!converterSaved){colorConverter=*conv;converterSaved=true;}
+    *conv=colorConverter;
+    if(monochrome){
+        conv->convert_rgb888=mono888;
+        conv->convert_rgb565=mono565;
+        conv->convert_rgb332=mono332;
+    }
+    uiMono=monochrome;
+    tft.clearClipRect();
+    return changed;
+}
+void boardEndUiFrame(){}
+void boardSkipUiFrame(){}
+void boardCancelUiFrame(){}
+namespace { uint16_t displayTile[320*kBoardScanRows]; }
+uint16_t* boardScanBuffer(){return displayTile;}
+void boardPushUiSprite(lgfx::LGFX_Sprite& sprite,int x,int y,int scaleX,int scaleY){
+    if(!uiMono && scaleX==1 && scaleY==1){sprite.pushSprite(&tft,x,y);return;}
+    int width=sprite.width(),outWidth=width*scaleX;
+    if(scaleX<1 || scaleY<1 || outWidth>320)return;
+    auto* palette=sprite.getPalette();
+    if(sprite.getColorConverter()->bits!=4 || !palette){Serial.println("# UI sprite needs an indexed palette");return;}
+    uint16_t colors[16];uint8_t levels[16];
+    for(int i=0;i<16;i++){
+        auto c=palette[i];colors[i]=lgfx::LovyanGFX::color565(c.R8(),c.G8(),c.B8());
+        levels[i]=csi::monoIndex(c.R8(),c.G8(),c.B8());
+    }
+    const auto* pixels=static_cast<const uint8_t*>(sprite.getBuffer());
+    int stride=(width+1)/2,rows=0,flushed=0;
+    tft.startWrite();
+    for(int sy=0;sy<sprite.height();sy++){
+        const uint8_t* source=pixels+sy*stride;
+        for(int dy=0;dy<scaleY;dy++){
+            int py=y+sy*scaleY+dy;
+            for(int sx=0;sx<outWidth;sx++){
+                uint8_t index=csi::palette4Index(source,sx/scaleX);
+                displayTile[rows*outWidth+sx]=uiMono?(csi::monoLevelPixel(levels[index],x+sx,py)?0xffff:0):colors[index];
+            }
+            rows++;
+            if(rows==kBoardScanRows || (sy==sprite.height()-1 && dy==scaleY-1)){
+                tft.pushImage(x,y+flushed,outWidth,rows,displayTile);tft.waitDMA();
+                flushed+=rows;rows=0;
+            }
+        }
+    }
+    tft.endWrite();
 }

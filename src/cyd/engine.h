@@ -58,7 +58,7 @@ void engineRebaseline();
 bool engineHasIp(char* out, int n); // dashboard address if any
 
 // zones (the model is read by the UI; call zonesLock around reads)
-csi::ZoneModel& zones();
+csi::ZoneModel* zones();  // null when the zone service is inactive or unavailable
 void zonesLock();
 void zonesUnlock();
 int zoneAdd(const char* name, uint16_t x, uint16_t y);   // -1 if full

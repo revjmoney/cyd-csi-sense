@@ -14,6 +14,16 @@
 namespace csi {
 namespace bitbit {
 
+bool fbExpandRow2x(const BitFb& f, int y, uint16_t on, uint16_t off, uint16_t* out, size_t pixels) {
+    if(!out || !f.p || f.w<=0 || y<0 || y>=f.h || pixels<(size_t)f.w*4)return false;
+    for(int x=0;x<f.w;x++) {
+        uint16_t color=fbGet(f,x,y)?on:off;
+        out[x*2]=out[x*2+1]=color;
+        out[f.w*2+x*2]=out[f.w*2+x*2+1]=color;
+    }
+    return true;
+}
+
 uint32_t mix(uint32_t v) {
     v ^= v >> 16;
     v *= 0x7FEB352Du;

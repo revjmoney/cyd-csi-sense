@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CYD-CSI-SENSE by JMSCNC, Copyright (C) 2026 Rev. J. Money / JMSCNC (jmscnc.com).
 // Licensed GPL-3.0-or-later; keep this attribution (GPLv3 section 7(b), see NOTICE.md).
+#include "runtime.h"
 #include "sensing.h"
 
 #include <math.h>
@@ -16,6 +17,7 @@ const char* linkName(int id) {
 const char* presenceName(Presence p) {
     switch (p) {
         case Presence::Calibrating: return "CALIBRATING";
+        case Presence::NoSignal: return "NO SIGNAL";
         case Presence::Empty: return "EMPTY";
         case Presence::Still: return "STILL";
         case Presence::Moving: return "MOVING";
@@ -191,10 +193,19 @@ void PresenceEngine::begin(uint32_t nowMs, uint32_t baselineMs) {
 const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& th, uint32_t nowMs) {
     ticks_++;
     out_.justCalibrated = false;
+    bool anyFresh=false;
+    for(int l=0;l<kNumLinks;l++) anyFresh|=links[l].fresh();
+    if(!anyFresh) {
+        out_=PresenceOut();
+        out_.state=Presence::NoSignal;
+        if(calibrating_ && !calibStarted_) start_=nowMs;
+        return out_;
+    }
     if (calibrating_) {
         if (!calibStarted_) {
             for (int l = 0; l < kNumLinks; l++) links[l].baselineStart();
             calibStarted_ = true;
+            start_=nowMs;
         }
         uint32_t el = nowMs - start_;
         out_.state = Presence::Calibrating;
@@ -202,7 +213,9 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
         if (el < baselineMs_) return out_;
         int ok = 0;
         for (int l = 0; l < kNumLinks; l++) ok += links[l].baselineFinish() ? 1 : 0;
-        if (ok == 0) {  // nothing heard yet: keep calibrating
+        if (ok == 0) {  // Not enough samples: report the missing data explicitly.
+            out_.state=Presence::NoSignal;
+            out_.calibPercent=0;
             start_ = nowMs;
             calibStarted_ = false;
             return out_;
@@ -280,7 +293,9 @@ const PresenceOut& PresenceEngine::update(LinkTracker* links, const Thresholds& 
                 if (k.rate() > bestRate) { bestRate = k.rate(); best = l; }
             }
             if (best >= 0) {
-                static float* s = new float[kBands * kHist];
+                static float* s = nullptr;
+                if(!s)s=runtime::makeArray<float>(runtime::Memory::Breathing,kBands*kHist);
+                if(!s){out_.breath.valid=false;out_.bpmSmooth=0;return out_;}
                 for (int b = 0; b < kBands; b++) links[best].series(b, kHist, s + b * kHist);
                 BreathResult r = estimateBreathing(s, kBands, kHist, kTickHz);
                 out_.breathLink = best;
