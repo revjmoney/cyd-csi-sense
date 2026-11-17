@@ -495,6 +495,7 @@ static void drawSetup(const app::Snapshot& s) {
     snprintf(b, sizeof(b), "csi %u drop %u", (unsigned)s.csiSeen, (unsigned)s.csiDropped);
     uiSurface().drawString(b, 212, y + 162);
     button(4,218,200,22,"SETUP WIZARD / PASSWORDS");
+    button(208,218,108,22,app::perimTheme()==app::THEME_RETRO?"THEME: 1-BIT":"THEME: COLOR",AMBER);
 }
 
 // pending mode/channel edits are applied (reboot) with APPLY
@@ -583,10 +584,15 @@ static bool touchSetupClassic(int x, int y, int y0, Settings& S, bool& live) {
 }
 
 static void touchSetup(int x, int y) {
-    if (hit(x, y, 4, 218, 200, 22)) { setupWizardOpen(); return; }
     Settings& S = app::settings();
     if (s_scanOpen) { touchSetupScan(x, y, S); return; }
     if (s_slotsOpen) { touchSetupSlots(x, y); return; }
+    if (hit(x, y, 4, 218, 200, 22)) { setupWizardOpen(); return; }
+    if (hit(x, y, 208, 218, 108, 22)) {
+        app::perimSetTheme(app::perimTheme()==app::THEME_RETRO?app::THEME_COLOR:app::THEME_RETRO);
+        s_full=true;
+        return;
+    }
     int y0 = kTabH + 22;
     if (s_pendMode == 255) { s_pendMode = S.mode; s_pendChan = S.channel; }
     bool live = false;

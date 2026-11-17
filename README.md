@@ -399,6 +399,8 @@ A lone CYD in ROUTER mode with no configured AP passively surveys nearby Wi-Fi a
 
 ### Serial and offline analysis
 
+On the touch **SETUP** screen, the bottom-right **THEME: COLOR / THEME: 1-BIT** button switches and saves the display style immediately in every mode. In camp mode, the control center sets the kit style.
+
 The USB serial console uses **921600 baud**. Select the intended unit with `pio device list` and verify its boot banner before flashing; Windows port numbers can change. The `diagnostics` command reports mode, master/node status, heap, CSI count/drops, setup state and display style without passwords. `resources` reports allocation ownership, task stack headroom and service overruns; `uitest` checks 100 HUD/WAVE buffer swaps. `displaytest` runs the visual test; `alerttest` also operates configured outputs.
 
 The CYD prints (921600 baud):
