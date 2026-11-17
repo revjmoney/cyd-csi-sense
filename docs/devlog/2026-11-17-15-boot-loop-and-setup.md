@@ -41,3 +41,7 @@ HUD and WAVE now share a guarded 20,004-byte retained allocation. The waterfall 
 The final router/solo diagnostics reported STILL, live CSI (11,011 received), zero dropped CSI, 19,740 bytes usable 8-bit heap and a 16,372-byte largest usable block. Total heap was 66,380 bytes; these are different memory measures. The display callback peaked at 105,530 microseconds, so the 40 ms frame quota is not a guaranteed frame rate. Service overruns remain visible in `resources`.
 
 The operator's router mode and 1-bit preference were preserved. These bench results do not establish outdoor range or multi-node detection performance.
+
+## Manual recalibration stack fix
+
+A serial `rebaseline` request caused a core-1 panic and restart; automatic calibration after restart completed and reported EMPTY with zero dropped CSI. Inspection found `LinkTracker::reset()` used an 18,160-byte stack temporary inside the 8,192-byte pipeline task. In-place reconstruction preserves the same default initialization and reduces its compiler-reported stack frame to 32 bytes. Host sensing tests pass. This fix was prepared without reflashing the board so the completed empty-area calibration could remain in use; installation requires another empty-area calibration.

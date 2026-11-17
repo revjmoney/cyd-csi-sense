@@ -27,7 +27,11 @@ const char* presenceName(Presence p) {
 
 // ---------------- LinkTracker ----------------
 
-void LinkTracker::reset() { *this = LinkTracker(); }
+void LinkTracker::reset() {
+    // Reconstruct in place: copying a temporary needs 18 KB on the pipeline stack.
+    this->~LinkTracker();
+    new (this) LinkTracker();
+}
 
 void LinkTracker::tick(const Bin* bin, uint32_t nowMs) {
     float row[kLinkDims];
