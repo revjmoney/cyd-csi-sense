@@ -1,5 +1,5 @@
 # Pinned CI tool versions (Dependabot keeps these current). Same versions as the local audit run.
 platformio==6.2.0
-lizard==1.26.0
+lizard==1.26.1
 cppcheck==1.5.3
 clang-tidy==23.1.4
