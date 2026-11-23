@@ -6,7 +6,7 @@ jobs:
   host:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sh test/host/run.sh
       - run: node test/host/test_setup_web.js
   firmware:
@@ -15,8 +15,8 @@ jobs:
       matrix:
         environment: [cyd-node, cyd, helper, node]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install platformio==6.1.19
@@ -24,8 +24,8 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install lizard==1.26.0 platformio==6.1.19
@@ -44,7 +44,7 @@ jobs:
           python .github/scripts/clang_compiledb.py compile_commands.json -o tidy/compile_commands.json
           run-clang-tidy -p tidy 'src/.*' > clang-tidy.txt 2>&1 || echo 'Clang diagnostics captured in artifact'
           python .github/scripts/to_sarif.py clang-tidy clang-tidy.txt clang-tidy.sarif
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: audit-reports
           path: |
