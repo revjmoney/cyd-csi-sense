@@ -2,4 +2,4 @@
 platformio==6.2.0
 lizard==1.26.1
 cppcheck==1.5.3
-clang-tidy==23.1.4
+clang-tidy==23.1.6
