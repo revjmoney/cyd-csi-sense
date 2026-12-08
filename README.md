@@ -326,7 +326,7 @@ It also builds the simulators (`sim_log`, `sim_perimeter`) and the tripwire fram
 
 ## Device theme
 
-The CYD and the dashboard use Jason's device theme: **pure black** background, **orange (#FF8C00) frames**, **light
+The CYD and the dashboard use RevJ's device theme: **pure black** background, **orange (#FF8C00) frames**, **light
 grey (#C8C8C8) text**, **red (#FF2020)** for alerts, highlights and lock state. Signal plots (waterfall, meters,
 links, motion trace) use an **orange-to-red ramp that stays grey when quiet**. The waterfall greys show the steady
 amplitude, and orange to red marks subcarriers moving away from their own running mean. Animations: a scanline sweep at
