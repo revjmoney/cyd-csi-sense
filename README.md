@@ -3,7 +3,7 @@
 **WiFi CSI presence, motion, breathing and zone sensing on a Cheap Yellow Display plus one helper ESP32.**
 *Spin the stock. Read the signal.*
 
-Made by **[JMSCNC](https://jmscnc.com)** (Rev. J. Money / Jason M. Shaner). Copyright (C) 2026 Rev. J. Money / JMSCNC.
+Made by **[JMSCNC](https://jmscnc.com)** (Rev. J. Money ). Copyright (C) 2026 Rev. J. Money / JMSCNC.
 
 **🌐 [jmscnc.com](https://jmscnc.com) · [Patreon](https://www.patreon.com/cw/jmscnc) · [X @stungod](https://x.com/stungod) ·
 [YouTube @revjmoney](https://youtube.com/@revjmoney) · [revjmoney.com](https://revjmoney.com) · [GitHub](https://github.com/revjmoney) ·
